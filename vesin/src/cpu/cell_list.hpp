@@ -2,7 +2,9 @@
 #define VESIN_CPU_CELL_LIST_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -12,33 +14,109 @@
 
 namespace vesin::cpu {
 
+/// One contiguous range of sorted points visited by the neighbor search,
+/// together with the periodic shift applied to all of them.
+struct CellSegment {
+    /// First sorted position in this segment
+    size_t begin;
+    /// One past the last sorted position in this segment
+    size_t end;
+    /// Cartesian shift to add to the positions of the points in this segment
+    Vector shift;
+    /// Integer shift (in units of the box vectors) corresponding to `shift`
+    CellShift cell_shift;
+    /// Is the cell containing the current point part of this segment, without
+    /// any periodic shift? A full list must then skip the point itself, while a
+    /// half list only takes the points after it.
+    bool contains_self;
+};
+
+/// One row of the search stencil: all the cell offsets `(dx, dy, dz)` with
+/// `dx_min <= dx <= dx_max`.
+struct StencilRow {
+    int32_t dy;
+    int32_t dz;
+    int32_t dx_min;
+    int32_t dx_max;
+};
+
+/// Geometry of the cell grid and the corresponding search stencil, see
+/// `CellList`.
+struct CellGrid {
+    /// number of cells in all directions
+    std::array<size_t, 3> n_cells = {1, 1, 1};
+    /// The search stencil, see the `CellList` documentation
+    std::vector<StencilRow> rows;
+};
+
+/// All the parameters `CellGrid` depends on, used to re-use the grid of a
+/// previous calculation when possible.
+struct CellGridKey {
+    Matrix matrix;
+    std::array<bool, 3> periodic = {false, false, false};
+    Vector distances_between_faces = {0, 0, 0};
+    double cutoff = 0;
+    size_t n_points = 0;
+    bool full = false;
+
+    bool operator==(const CellGridKey& other) const {
+        return matrix == other.matrix && periodic == other.periodic &&
+               distances_between_faces == other.distances_between_faces &&
+               cutoff == other.cutoff && n_points == other.n_points &&
+               full == other.full;
+    }
+};
+
 /// All memory allocations used by the CPU cell-list algorithm, stored
 /// separately from `CellList` so they can be reused across calls to
 /// `cell_list_neighbors()`. Each call clears and rewrites the data, only the
 /// allocations (vector capacity) are kept.
 struct CellListBuffersCPU {
+    /// Grid used by the last calculation, and the parameters it was created
+    /// with. This is re-used as long as the parameters stay the same, since
+    /// picking the grid and building the stencil is not free. `grid_key` is
+    /// empty until the first grid is created.
+    CellGrid grid;
+    std::optional<CellGridKey> grid_key;
+
+    /// `point_cell[i]` is the linear index of the cell containing point `i`
+    std::vector<uint32_t> point_cell;
+    /// `point_shift[i]` is the periodic shift wrapping point `i` into the box
+    std::vector<CellShift> point_shift;
+
+    /// `cell_start[c]` is the first sorted position in cell `c`, and
+    /// `cell_start[n_cells]` is the total number of points.
+    std::vector<size_t> cell_start;
+
     /// `original_index[s]` is the original point index at sorted position `s`.
     std::vector<size_t> original_index;
     /// `sorted_shifts[s]` is the CellShift of the point at sorted position `s`.
     std::vector<CellShift> sorted_shifts;
-    /// `cell_start[c]` is the first sorted position in cell `c`.
-    std::vector<size_t> cell_start;
-    /// `cell_count[c]` is the number of points in cell `c`.
-    std::vector<size_t> cell_count;
-    /// `wrapped_positions[s]` is the position of the point at sorted position
-    /// `s` wrapped back into the unit cell.
-    std::vector<Vector> wrapped_positions;
+    /// Positions of the points at sorted position `s`, wrapped back into the
+    /// unit cell, stored one component at the time so the distance loops can
+    /// be vectorized.
+    std::vector<double> sorted_x;
+    std::vector<double> sorted_y;
+    std::vector<double> sorted_z;
 
-    /// Per-point neighbor count before the prefix sum (first pass). After
-    /// `cell_list_neighbors()` returns, `count[i]` is the offset of the first
-    /// pair of point `i` in the output, and `count[n_points]` is the total
-    /// number of pairs.
-    std::vector<size_t> count;
-    /// Scratch: per-thread partial counts merged into `count` (first pass).
-    std::vector<std::vector<size_t>> local_counts;
+    /// `pair_offsets[i]` is the number of pairs with point `i` as their first
+    /// point, then (after a prefix sum) where these pairs start in the output.
+    std::vector<size_t> pair_offsets;
+
+    /// Per-task partial sums for the parallel prefix sums
+    std::vector<size_t> partial_sums;
+
+    /// Per-thread scratch space for `CellList::cell_segments()`
+    std::vector<std::vector<CellSegment>> segments;
 };
 
-class ThreadPool;
+/// Cost of checking one candidate pair in the cell list search, in
+/// microseconds. This is measured on a small synthetic system the first time
+/// it is needed.
+double candidate_cost_us();
+
+/// Cost of writing out one pair, in units of `candidate_cost_us()`
+constexpr double PAIR_COST = 6.0;
 
 void cell_list_neighbors(
     const Vector* points,
@@ -53,162 +131,142 @@ void cell_list_neighbors(
 /// The cell list is used to sort points inside bins/cells.
 ///
 /// Points are binned into a 3-D grid of cells whose size is determined by the
-/// cutoff and the bounding box. `build()` bins all points into their cells
-/// and finalises the cell list into a compressed sparse row (CSR) layout that
-/// supports efficient per-point neighbour queries via `foreach_neighbor_of()`.
+/// cutoff and the bounding box. `build()` sorts all points by cell, and the
+/// neighbor search then walks the cells around each cell.
 ///
-/// The data arrays live in a caller-owned `CellListBuffersCPU`, so the allocated
-/// storage can be reused across neighbor list calls; this `CellList` only holds
-/// the grid geometry (box, cells per direction, search range) and a reference
-/// to the buffers.
+/// The data arrays live in a caller-owned `CellListBuffersCPU`, so the
+/// allocated storage can be reused across neighbor list calls; this `CellList`
+/// only holds the grid geometry (box, cells per direction, search stencil) and
+/// a reference to the buffers.
 ///
-/// ## CSR layout
+/// ## Sorted layout
 ///
-/// `build()` first bins each point into its cell (computing the periodic wrap
-/// shift if the box is periodic), then flattens the per-cell point lists into a
-/// single contiguous sequence of "sorted positions", laid out cell by cell in
-/// row-major cell order. Three parallel arrays indexed by sorted position `s`
-/// store the point data:
+/// `build()` assigns each point to a cell (computing the periodic wrap shift if
+/// the box is periodic), then lays out all the points cell by cell, in
+/// row-major cell order (x varies fastest). Within a cell, points are kept in
+/// their original order, which makes the output deterministic. Arrays indexed
+/// by the "sorted position" `s` store the point data: the original index, the
+/// periodic wrap shift and the wrapped position. `cell_start[c]` gives the
+/// first sorted position of cell `c`, and cell `c` contains the points in
+/// `[cell_start[c], cell_start[c + 1])`.
 ///
-///  - `original_index[s]` — the original point index;
-///  - `sorted_shifts[s]` — the periodic wrap shift;
-///  - `wrapped_positions[s]` — the position wrapped back into the unit cell.
+/// ## Search stencil
 ///
-/// The cell structure is then compressed into two offset arrays, mirroring
-/// the row pointers of a CSR matrix:
+/// The search stencil is the set of cell offsets `(dx, dy, dz)` to visit
+/// around a cell to find all the neighbors of the points in this cell. The
+/// same stencil is used for all cells.
 ///
-///  - `cell_start[c]` — the first sorted position belonging to cell `c`;
-///  - `cell_count[c]` — the number of points in cell `c`.
+/// Since x varies fastest, a run of consecutive cells along x is also a
+/// contiguous range of sorted positions. The search stencil is stored as a
+/// list of rows, each one covering a range of offsets along x for a given
+/// offset along y and z. Visiting a row around a given cell is then a scan over
+/// one contiguous range of points (or a few ranges, when the row wraps around
+/// the periodic boundaries), see `cell_segments()`.
 ///
-/// The points of cell `c` therefore occupy the contiguous range
-/// `[cell_start[c], cell_start[c] + cell_count[c])`. `build()` fills these
-/// arrays directly, without any intermediate per-cell storage: a first pass
-/// counts the points per cell, a prefix sum derives the `cell_start` offsets,
-/// and a second pass scatters each point into its final CSR slot. Traversing a
-/// neighbouring cell during a query is then just a sequential scan of that
-/// slice.
+/// ## Example
+///
+/// Take a periodic 6 x 4 grid (looking at a single `z` slice, `dz = 0`), with
+/// a stencil going from `dx = -2` to `dx = +2` and from `dy = -1` to `dy = +1`.
+/// The linear index of cell `(x, y)` is `x + 6 * y`. Here is the full-list
+/// stencil around the cell `@@` at `(4, 1)`, i.e. cell 10:
+///
+/// ```text
+///          x =  0   1   2   3   4   5
+///   y = 0     [++][  ][##][##][##][##]   <- row (dy = -1, dx in [-2, 2])
+///   y = 1     [++][  ][##][##][@@][##]   <- row (dy =  0, dx in [-2, 2])
+///   y = 2     [++][  ][##][##][##][##]   <- row (dy = +1, dx in [-2, 2])
+///   y = 3     [  ][  ][  ][  ][  ][  ]      (out of the stencil)
+/// ```
+///
+/// Each row covers `x = 2 ... 6` around this cell, and `x = 6` wraps around the
+/// periodic boundary to `x = 0` (`++`). The rows are then split in two segments
+/// each: one for `x = 2 ... 5` without shift, and one for `x = 0` with a shift
+/// of `+1` along the first box vector.
+///
+/// In memory, row `y = 1` is cells 6 to 11, and the corresponding points are
+/// contiguous in the sorted arrays:
+///
+/// ```text
+///   cell          6         7         8         9        10        11
+///            |  x = 0  |  x = 1  |  x = 2  |  x = 3  |  x = 4  |  x = 5  |
+///            ^         ^         ^                                       ^
+///    cell_start[6]     |   cell_start[8]                      cell_start[12]
+///              cell_start[7]
+///
+///            [segment B]         [              segment A                ]
+///            shift: +1 along     no shift, contains the current point
+///            first box vector
+/// ```
+///
+/// Segment A contains the cell of the current point itself, so a full list
+/// scans `[begin, sorted_i)` and `(sorted_i, end)` to skip the point itself,
+/// and a half list only scans `(sorted_i, end)`.
+///
+/// A half list only keeps one of `{offset, -offset}`: here, that would be the
+/// row `dy = +1` entirely and `dx = 0 ... 2` in the row `dy = 0`, and not the
+/// row `dy = -1`.
+///
+/// The segments only depend on the cell, so they are computed once per cell
+/// and then re-used for all the points in this cell. In 3D, the stencil also
+/// contains rows for all the `dz` offsets, and rows can be shorter than the
+/// full `[-n_search, n_search]` range when the cells at their ends are too far
+/// away to contain any neighbor.
 class CellList {
 public:
     /// Create a new `CellList` for the given bounding box and cutoff,
     /// determining all required parameters. `n_points` is the number of points
-    /// that will be given to `build()`. All data arrays are stored in
-    /// `buffers`, which must outlive this object.
-    CellList(CellListBuffersCPU& buffers, BoundingBox box, double cutoff, size_t n_points);
+    /// that will be given to `build()`, and `full` selects whether the stencil
+    /// is set up for a full or a half neighbor list. All data arrays are stored
+    /// in `buffers`, which must outlive this object.
+    CellList(CellListBuffersCPU& buffers, BoundingBox box, double cutoff, size_t n_points, bool full);
 
-    /// Build the cell list for the given points: bin the points into cells,
-    /// then produce the CSR layout and the wrapped positions (see the class
-    /// documentation). Must be called before `foreach_neighbor_of()`. Can be
-    /// called again on the same `CellList` to re-bin a new set of points.
-    void build(const Vector* points, size_t n_points);
+    /// Sort the points into cells, using up to `n_threads` threads from the
+    /// global thread pool.
+    void build(const Vector* points, size_t n_points, size_t n_threads);
 
-    /// Iterate over all neighbours of the point at `sorted_i`, calling
-    /// `callback(point_j, shift, vector, distance2)` for each pair that passes
-    /// the cutoff. Dispatches to `foreach_neighbor_of_half()` or
-    /// `foreach_neighbor_of_full()` depending on `options.full`.
-    template <typename Function>
-    void foreach_neighbor_of(size_t sorted_i, VesinOptions options, Function callback) const {
-        if (options.full) {
-            this->foreach_neighbor_of_full(sorted_i, options, callback);
-        } else {
-            this->foreach_neighbor_of_half(sorted_i, options, callback);
-        }
+    /// Total number of cells in the grid
+    size_t n_cells_total() const {
+        const auto& n_cells = buffers_.grid.n_cells;
+        return n_cells[0] * n_cells[1] * n_cells[2];
     }
-
-    /// Original index of the point at sorted position `sorted`.
-    size_t original_index(size_t sorted) const { return buffers_.original_index[sorted]; }
 
     /// Number of cells in each direction of the grid.
-    const std::array<size_t, 3>& n_cells() const { return n_cells_; }
-    /// Get the search range.
-    const std::array<int32_t, 3>& n_search() const { return n_search_; }
+    const std::array<size_t, 3>& n_cells() const {
+        return buffers_.grid.n_cells;
+    }
+
+    /// Number of rows in the search stencil
+    size_t stencil_rows() const {
+        return buffers_.grid.rows.size();
+    }
+
+    /// Estimated cost of the search around a single point, in units of the
+    /// cost of checking one candidate pair.
+    double search_cost(size_t n_points) const;
+
+    /// Estimated cost of setting up the segments around a single cell, in
+    /// units of the cost of checking one candidate pair.
+    double segments_setup_cost() const;
+
     /// Get the bounding box.
-    const BoundingBox& box() const { return box_; }
+    const BoundingBox& box() const {
+        return box_;
+    }
+
+    /// Compute all the segments of points to visit to find the neighbors of
+    /// the points in `cell`, storing them in `segments`
+    void cell_segments(size_t cell, std::vector<CellSegment>& segments) const;
 
 private:
-    /// Data arrays for the cell list, owned by the caller.
-    CellListBuffersCPU& buffers_;
-
-    BoundingBox box_;
-
-    /// How many cells do we need to look at when searching neighbors to include
-    /// all neighbors below cutoff
-    std::array<int32_t, 3> n_search_;
-
-    /// number of cells in all directions
-    std::array<size_t, 3> n_cells_;
-
-    /// Canonical half of the cell-offset cube `[-n_search, n_search]^3`: for
-    /// every nonzero offset, keeps exactly one of `{v, -v}`. Used by
-    /// `foreach_neighbor_of_half()` to build a half neighbor list by visiting
-    /// each cell-to-cell pair once (instead of visiting the full cube and
-    /// discarding half of the discovered pairs after the fact).
-    std::vector<std::array<int32_t, 3>> half_offsets_;
-
-    /// Whether `offset_out_of_reach()` can be used. It needs every direction to
-    /// wrap the same way, so that the cell at a given offset is always the
-    /// parallelepiped `cell_vectors_` describes.
-    bool can_prune_offsets_ = false;
-
-    /// Edge vectors of a single cell: `box.matrix()[d] / n_cells[d]` when every
-    /// direction is periodic, and the axis-aligned cell of the bounding box
-    /// grid when none of them is. Only meaningful when `can_prune_offsets_` is
-    /// true.
-    std::array<Vector, 3> cell_vectors_;
-
-    /// For the full list, `offset_out_of_reach()` evaluated once per offset of
-    /// `[-n_search, n_search]^3`, indexed by `offset_index()`. Held as bytes
-    /// rather than `bool` to avoid the `std::vector<bool>` specialization.
-    std::vector<uint8_t> cell_out_of_reach_;
-
-    /// Index into `cell_out_of_reach_` for a cell offset.
-    size_t offset_index(int32_t dx, int32_t dy, int32_t dz) const {
-        auto ix = static_cast<size_t>(dx) + static_cast<size_t>(n_search_[0]);
-        auto iy = static_cast<size_t>(dy) + static_cast<size_t>(n_search_[1]);
-        auto iz = static_cast<size_t>(dz) + static_cast<size_t>(n_search_[2]);
-        auto nx = 2 * static_cast<size_t>(n_search_[0]) + 1;
-        auto ny = 2 * static_cast<size_t>(n_search_[1]) + 1;
-        return (iz * ny + iy) * nx + ix;
-    }
-
-    /// True when no point of the cell at `(dx, dy, dz)` cells from the current
-    /// one can be within the cutoff of any point of the current cell, so the
-    /// whole cell can be skipped without looking at its contents.
-    ///
-    /// Two points in cells `delta` apart are separated by `(delta + w) . cell`
-    /// for some `w` in `[-1, 1]^3`. Projecting on `v = delta . cell` bounds
-    /// their distance below by `|v| - sum_d |cell_d . v| / |v|`, which is
-    /// rearranged here into `gap = |v|^2 - sum_d |cell_d . v|` to avoid a
-    /// square root and a division.
-    bool offset_out_of_reach(int32_t dx, int32_t dy, int32_t dz, double cutoff2) const {
-        assert(can_prune_offsets_);
-        auto v = cell_vectors_[0] * static_cast<double>(dx)
-               + cell_vectors_[1] * static_cast<double>(dy)
-               + cell_vectors_[2] * static_cast<double>(dz);
-
-        auto v2 = v.dot(v);
-        auto reach = std::abs(cell_vectors_[0].dot(v))
-                   + std::abs(cell_vectors_[1].dot(v))
-                   + std::abs(cell_vectors_[2].dot(v));
-
-        auto gap = v2 - reach;
-        return gap > 0.0 && gap * gap >= cutoff2 * v2;
-    }
-
     /// Compute the linear index of the cell containing a point at `position`,
     /// together with the periodic wrap shift used to place it inside the cell.
     std::pair<size_t, CellShift> point_cell(Vector position) const;
 
-    /// Half-list implementation of `foreach_neighbor_of()`: visits each
-    /// unordered pair of points below cutoff exactly once, using a canonical
-    /// half of the cell-offset cube (see `half_offsets_`).
-    template <typename Function>
-    void foreach_neighbor_of_half(size_t sorted_i, VesinOptions options, Function callback) const;
+    /// Data arrays for the cell list, owned by the caller. This also
+    /// contains the grid (`buffers_.grid`).
+    CellListBuffersCPU& buffers_;
 
-    /// Full-list implementation of `foreach_neighbor_of()`: visits every
-    /// ordered pair of points below cutoff, scanning the full cell-offset
-    /// cube `[-n_search, n_search]^3`.
-    template <typename Function>
-    void foreach_neighbor_of_full(size_t sorted_i, VesinOptions options, Function callback) const;
+    BoundingBox box_;
 };
 
 /// Write a padding pseudo-pair `(point, SIZE_MAX)` with zero shift, distance

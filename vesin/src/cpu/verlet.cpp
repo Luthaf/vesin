@@ -147,7 +147,7 @@ void VerletList::rebuild(
     // single block and we know how many neighbors it has at the end of the
     // first filter pass.
     const auto& candidates_extra = *static_cast<ExtraDataCpu*>(buffers_.candidates.opaque);
-    buffers_.candidate_offsets = candidates_extra.cell_list_buffers.count;
+    buffers_.candidate_offsets = candidates_extra.cell_list_buffers.pair_offsets;
     assert(buffers_.candidate_offsets.size() == n_points + 1);
 
     buffers_.block_points.clear();

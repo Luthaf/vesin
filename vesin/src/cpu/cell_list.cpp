@@ -11,7 +11,9 @@
 
 #include "../outputs.hpp"
 #include "./cell_list.hpp"
+#include "./prefix_sum.hpp"
 #include "./threadpool.hpp"
+#include "./verlet.hpp"
 
 #if defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER)
 #define VESIN_RESTRICT __restrict
@@ -386,77 +388,59 @@ struct NeighborListWriter {
         }
     }
 };
+
+/// Writer for `fill_pairs`, storing pairs in `VerletCandidates`
+struct CandidatesWriter {
+    uint32_t* second;
+    uint32_t* shifts;
+
+    void operator()(size_t offset, size_t point_i, size_t point_j, const CellShift& shift, const Vector& vector, double distance2) const {
+        (void)point_i;
+        (void)vector;
+        (void)distance2;
+
+        // `cell_list_candidates()` checks that all shifts can be packed
+        // before searching for pairs
+        assert(VerletCandidates::can_pack(shift));
+        second[offset] = static_cast<uint32_t>(point_j);
+        shifts[offset] = VerletCandidates::pack_shift(shift);
+    }
+
+    void padding(size_t offset, size_t point_i) const {
+        (void)this;
+        (void)offset;
+        (void)point_i;
+
+        // the candidates are never padded
+        assert(false && "this should not be reachable");
+    }
+};
 } // namespace
 
-/// In-place inclusive prefix sum of `values`, using up to `n_threads` threads
-/// from the global thread pool for large arrays. `scratch` is used as
-/// temporary storage.
-static void inclusive_prefix_sum(std::vector<size_t>& values, std::vector<size_t>& scratch, size_t n_threads) {
-    auto n = values.size();
-    // below this size, a single thread is faster than dispatching to the pool
-    constexpr size_t MIN_PARALLEL_SCAN = 1 << 15;
-    if (n_threads <= 1 || n < MIN_PARALLEL_SCAN) {
-        for (size_t i = 1; i < n; i++) {
-            values[i] += values[i - 1];
-        }
-        return;
-    }
-
-    // First compute the sum of each block, then the prefix sum of block sums,
-    // and finally the prefix sum inside each block, starting from the sum of
-    // all the blocks before.
-    auto& pool = ThreadPool::global();
-    auto n_blocks = n_threads;
-    scratch.assign(n_blocks + 1, 0);
-
-    pool.run(n_threads, n_blocks, Scheduling::dynamic(1), [&](size_t block, size_t) {
-        auto begin = block * n / n_blocks;
-        auto end = (block + 1) * n / n_blocks;
-        size_t sum = 0;
-        for (size_t i = begin; i < end; i++) {
-            sum += values[i];
-        }
-        scratch[block + 1] = sum;
-    });
-
-    for (size_t block = 0; block < n_blocks; block++) {
-        scratch[block + 1] += scratch[block];
-    }
-
-    pool.run(n_threads, n_blocks, Scheduling::dynamic(1), [&](size_t block, size_t) {
-        auto begin = block * n / n_blocks;
-        auto end = (block + 1) * n / n_blocks;
-        auto running = scratch[block];
-        for (size_t i = begin; i < end; i++) {
-            running += values[i];
-            values[i] = running;
-        }
-    });
-}
-
 namespace {
-/// Result of `build_and_count()`
+/// Result of `build_cell_list()`, completed by `compute_pair_offsets()`
 struct CountedPairs {
-    /// Total number of pairs
+    /// Total number of pairs, set by `compute_pair_offsets()`
     size_t n_pairs;
     /// Maximal number of threads to use
     size_t max_threads;
+    /// Number of threads to use to build the cell list and count the pairs
+    size_t search_threads;
     /// Estimated cost of searching around all points once, in microseconds
     double search_cost;
 };
 } // namespace
 
-/// Build the cell list for the given points, and count the number of pairs
-/// for each point, setting `buffers.pair_offsets` to the offsets at which each
-/// point should start writing its pairs.
-static CountedPairs build_and_count(
+/// Build the cell list for the given points, and pick the number of threads
+/// to use for the search.
+static CountedPairs build_cell_list(
     CellList& cell_list,
-    CellListBuffersCPU& buffers,
     const Vector* points,
     size_t n_points,
     VesinOptions options
 ) {
     auto counted = CountedPairs();
+    counted.n_pairs = 0;
 
     // Determine the number of threads to use based on the estimated cost of
     // the search, and the cost of dispatching work to the thread pool. For
@@ -472,9 +456,24 @@ static CountedPairs build_and_count(
         // pool for large systems
         n_run_calls += 3;
     }
-    auto thread_count = pick_n_threads(counted.search_cost, n_run_calls, counted.max_threads);
+    counted.search_threads = pick_n_threads(counted.search_cost, n_run_calls, counted.max_threads);
 
-    cell_list.build(points, n_points, thread_count);
+    cell_list.build(points, n_points, counted.search_threads);
+
+    return counted;
+}
+
+/// Count the number of pairs for each point after `build_cell_list()`, setting
+/// `buffers.pair_offsets` to the offsets at which each point should start
+/// writing its pairs, and `counted.n_pairs` to the total number of pairs.
+static void compute_pair_offsets(
+    const CellList& cell_list,
+    CellListBuffersCPU& buffers,
+    VesinOptions options,
+    size_t n_points,
+    CountedPairs& counted
+) {
+    auto thread_count = counted.search_threads;
 
     // First count all neighbours per point, then get the write offset for each
     // point in the output array.
@@ -502,11 +501,9 @@ static CountedPairs build_and_count(
         inclusive_prefix_sum(buffers.pair_offsets, buffers.partial_sums, thread_count);
     }
     counted.n_pairs = buffers.pair_offsets[n_points];
-
-    return counted;
 }
 
-/// Write all the pairs with `writer`, after `build_and_count()`
+/// Write all the pairs with `writer`, after `compute_pair_offsets()`
 template <typename Writer>
 static void write_pairs(
     const CellList& cell_list,
@@ -554,7 +551,8 @@ void vesin::cpu::cell_list_neighbors(
     assert(options.algorithm == VesinCellList);
 
     auto cell_list = CellList(buffers, std::move(box), options.cutoff, n_points, options.full);
-    auto counted = build_and_count(cell_list, buffers, points, n_points, options);
+    auto counted = build_cell_list(cell_list, points, n_points, options);
+    compute_pair_offsets(cell_list, buffers, options, n_points, counted);
 
     // Allocate output buffers at least as large as the retained capacity,
     // growing to `n_pairs` when needed.
@@ -589,6 +587,62 @@ void vesin::cpu::cell_list_neighbors(
     capacity = neighbors.capacity;
 }
 
+bool vesin::cpu::cell_list_candidates(
+    const Vector* points,
+    size_t n_points,
+    BoundingBox box,
+    VesinOptions options,
+    CellListBuffersCPU& buffers,
+    VerletCandidates& candidates
+) {
+    if (n_points > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+
+    auto cell_list = CellList(buffers, std::move(box), options.cutoff, n_points, options.full);
+    auto counted = build_cell_list(cell_list, points, n_points, options);
+
+    // Check that all the shifts can be packed before searching for pairs. The
+    // shift of a pair is `segment.cell_shift + shift_i - shift_j` (see
+    // `fill_pairs()`), where the first term is bounded by
+    // `max_segment_shift()`, and the two others are the shifts wrapping the
+    // points back into the box.
+    if (n_points > 0) {
+        auto min_wrap = buffers.sorted_shifts[0];
+        auto max_wrap = buffers.sorted_shifts[0];
+        for (const auto& shift: buffers.sorted_shifts) {
+            for (size_t d = 0; d < 3; d++) {
+                min_wrap[d] = std::min(min_wrap[d], shift[d]);
+                max_wrap[d] = std::max(max_wrap[d], shift[d]);
+            }
+        }
+
+        auto max_segment_shift = cell_list.max_segment_shift();
+        for (size_t d = 0; d < 3; d++) {
+            // computed in 64-bit to avoid any overflow
+            auto max_shift = static_cast<int64_t>(max_segment_shift[d])
+                           + static_cast<int64_t>(max_wrap[d])
+                           - static_cast<int64_t>(min_wrap[d]);
+            if (max_shift > VerletCandidates::MAX_SHIFT) {
+                return false;
+            }
+        }
+    }
+
+    compute_pair_offsets(cell_list, buffers, options, n_points, counted);
+
+    candidates.offsets = buffers.pair_offsets;
+    candidates.second.resize(counted.n_pairs);
+    candidates.shifts.resize(counted.n_pairs);
+
+    auto writer = CandidatesWriter{
+        candidates.second.data(),
+        candidates.shifts.data(),
+    };
+    write_pairs(cell_list, buffers, options, counted, n_points, writer);
+
+    return true;
+}
 
 static double measure_candidate_cost_us() {
     // This is used to decide how many threads to use, so we want it to be as
@@ -1108,6 +1162,30 @@ void CellList::cell_segments(size_t cell, std::vector<CellSegment>& segments) co
             segments.push_back(segment);
         }
     }
+}
+
+std::array<int32_t, 3> CellList::max_segment_shift() const {
+    // `cell_segments()` wraps the cell `c + offset` back into the grid for all
+    // cells `c` in `[0, n_cells - 1]`, so the most negative shift comes from
+    // `c = 0` and the smallest offset, and the most positive one from
+    // `c = n_cells - 1` and the largest offset.
+    const auto n_cells = buffers_.grid.n_cells;
+    auto max_shift = std::array<int32_t, 3>{0, 0, 0};
+    for (const auto& row: buffers_.grid.rows) {
+        auto min_offset = std::array<int32_t, 3>{row.dx_min, row.dy, row.dz};
+        auto max_offset = std::array<int32_t, 3>{row.dx_max, row.dy, row.dz};
+        for (size_t d = 0; d < 3; d++) {
+            if (!box_.periodic(d)) {
+                continue;
+            }
+
+            auto last_cell = static_cast<int32_t>(n_cells[d]) - 1;
+            auto lowest = std::get<0>(divmod(min_offset[d], n_cells[d]));
+            auto highest = std::get<0>(divmod(last_cell + max_offset[d], n_cells[d]));
+            max_shift[d] = std::max({max_shift[d], -lowest, highest});
+        }
+    }
+    return max_shift;
 }
 
 std::pair<size_t, CellShift> CellList::point_cell(Vector position) const {

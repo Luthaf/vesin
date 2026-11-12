@@ -47,11 +47,26 @@ static void run_neighbors(
         auto state = VerletList(extra.verlet_buffers);
         state.set_options(options);
 
+        auto cached = true;
         if (state.needs_rebuild(points, n_points, box)) {
-            state.rebuild(points, n_points, box);
+            cached = state.rebuild(points, n_points, box, extra.cell_list_buffers);
         }
 
-        state.filter(points, box, options, raw_neighbors, capacity);
+        if (cached) {
+            state.filter(points, box, options, raw_neighbors, capacity);
+        } else {
+            // the candidates can not be stored in the Verlet list, compute the
+            // neighbors directly instead.
+            cell_list_neighbors(
+                points,
+                n_points,
+                std::move(box),
+                options,
+                extra.cell_list_buffers,
+                raw_neighbors,
+                capacity
+            );
+        }
     } else {
         cell_list_neighbors(
             points,

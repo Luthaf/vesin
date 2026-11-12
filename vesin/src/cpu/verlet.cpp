@@ -1,22 +1,16 @@
 #include <algorithm>
+#include <atomic>
 #include <cassert>
-#include <chrono>
 #include <cmath>
-#include <cstdint>
 #include <cstring>
 
-#include <limits>
-
+#include "../outputs.hpp"
 #include "./cell_list.hpp"
-#include "./extra_data.hpp"
-#include "./neighbors.hpp"
+#include "./prefix_sum.hpp"
 #include "./threadpool.hpp"
 #include "./verlet.hpp"
 
 using namespace vesin::cpu;
-
-/// Target number of candidates in a single block when filtering
-static constexpr size_t FILTER_BLOCK_SIZE = 2048;
 
 // Sum of the two largest box-corner displacements, used to shrink the Verlet
 // rebuild threshold when the box deforms (e.g. NPT).
@@ -44,17 +38,18 @@ static double corner_point_displacements(const Matrix& box, const Matrix& ref_bo
     return std::sqrt(delta1) + std::sqrt(delta2);
 }
 
-VerletBuffersCPU::~VerletBuffersCPU() {
-    if (candidates.device.type == VesinCPU) {
-        cpu::free_neighbors(candidates);
-    }
+/// Number of threads requested in `options`
+static size_t max_threads(const VesinOptions& options, size_t n_tasks) {
+    auto threads = std::max<size_t>(1, static_cast<size_t>(options.n_threads));
+    return std::min(threads, std::max<size_t>(1, n_tasks));
 }
 
 void VerletList::clear_candidates() {
+    buffers_.candidates.offsets.clear();
+    buffers_.candidates.second.clear();
+    buffers_.candidates.shifts.clear();
     buffers_.has_cache = false;
     buffers_.ref_points.clear();
-    buffers_.candidate_offsets.clear();
-    buffers_.block_points.clear();
 }
 
 void VerletList::set_options(VesinOptions options) {
@@ -103,21 +98,47 @@ bool VerletList::needs_rebuild(
     // box into account, see the implementation of LAMMPS:
     // https://github.com/lammps/lammps/blob/3bfc12b02799eedf79d779d66fad8c4c60554084/src/neighbor.cpp#L2434-L2448
     auto half_threshold_sq = (sqrt(half_skin_sq) - half_displacement) * (sqrt(half_skin_sq) - half_displacement);
-    for (size_t i = 0; i < n_points; i++) {
-        auto displacement = points[i] - buffers_.ref_points[i];
-        double displacement_sq = displacement.dot(displacement);
-        if (displacement_sq > half_threshold_sq) {
-            return true;
+    const auto* ref_points = buffers_.ref_points.data();
+    auto moved_too_much = [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; i++) {
+            auto displacement = points[i] - ref_points[i];
+            double displacement_sq = displacement.dot(displacement);
+            if (displacement_sq > half_threshold_sq) {
+                return true;
+            }
         }
+        return false;
+    };
+
+    // Checking a point takes around a nanosecond, so a single thread is fine
+    // until the system gets large.
+    constexpr size_t POINTS_PER_TASK = 16384;
+    auto n_tasks = (n_points + POINTS_PER_TASK - 1) / POINTS_PER_TASK;
+    if (n_tasks <= 1) {
+        return moved_too_much(0, n_points);
     }
 
-    return false;
+    auto rebuild = std::atomic<bool>(false);
+    auto& pool = ThreadPool::global();
+    pool.run(max_threads(buffers_.options, n_tasks), n_tasks, Scheduling::dynamic(1), [&](size_t task, size_t) {
+        if (rebuild.load(std::memory_order_relaxed)) {
+            return;
+        }
+        auto begin = task * POINTS_PER_TASK;
+        auto end = std::min(n_points, begin + POINTS_PER_TASK);
+        if (moved_too_much(begin, end)) {
+            rebuild.store(true, std::memory_order_relaxed);
+        }
+    });
+
+    return rebuild.load();
 }
 
-void VerletList::rebuild(
+bool VerletList::rebuild(
     const Vector* points,
     size_t n_points,
-    const BoundingBox& box
+    const BoundingBox& box,
+    CellListBuffersCPU& cell_buffers
 ) {
     this->clear_candidates();
 
@@ -125,39 +146,30 @@ void VerletList::rebuild(
     auto build_options = VesinOptions();
     build_options.cutoff = options.cutoff + options.skin;
     build_options.full = options.full;
-    build_options.sorted = false;
-    build_options.algorithm = options.algorithm;
+    build_options.sorted = true;
+    build_options.algorithm = VesinCellList;
     build_options.return_shifts = true;
     build_options.return_distances = false;
     build_options.return_vectors = false;
     build_options.skin = 0.0;
     build_options.n_threads = options.n_threads;
 
-    buffers_.candidates.device = {VesinCPU, 0};
-
     auto periodic = std::array<bool, 3>{box.periodic(0), box.periodic(1), box.periodic(2)};
     auto candidate_box = BoundingBox(box.matrix(), periodic.data());
-    candidate_box.make_bounding_for(reinterpret_cast<const double (*)[3]>(points), n_points, build_options.cutoff);
+    candidate_box.make_bounding_for(points, n_points, build_options.cutoff);
 
-    cpu::neighbors(points, n_points, std::move(candidate_box), build_options, buffers_.candidates);
+    auto success = cell_list_candidates(
+        points,
+        n_points,
+        std::move(candidate_box),
+        build_options,
+        cell_buffers,
+        buffers_.candidates
+    );
 
-    // The candidates of each point are contiguous, starting at the offset
-    // computed by `cell_list_neighbors`. Group whole points in blocks of
-    // around `FILTER_BLOCK_SIZE` candidates, so each point is filtered by a
-    // single block and we know how many neighbors it has at the end of the
-    // first filter pass.
-    const auto& candidates_extra = *static_cast<ExtraDataCpu*>(buffers_.candidates.opaque);
-    buffers_.candidate_offsets = candidates_extra.cell_list_buffers.pair_offsets;
-    assert(buffers_.candidate_offsets.size() == n_points + 1);
-
-    buffers_.block_points.clear();
-    buffers_.block_points.push_back(0);
-    auto block_start = size_t(0);
-    for (size_t i = 0; i < n_points; i++) {
-        if (buffers_.candidate_offsets[i + 1] - block_start >= FILTER_BLOCK_SIZE || i + 1 == n_points) {
-            buffers_.block_points.push_back(i + 1);
-            block_start = buffers_.candidate_offsets[i + 1];
-        }
+    if (!success) {
+        this->clear_candidates();
+        return false;
     }
 
     buffers_.ref_points.resize(n_points);
@@ -168,13 +180,125 @@ void VerletList::rebuild(
     }
 
     buffers_.has_cache = true;
+    return true;
 }
 
+namespace {
+
+/// Everything needed to compute the vector between a point and its cached
+/// candidate neighbors.
+struct CandidateLoop {
+    const Vector* points;
+    const VerletCandidates& candidates;
+    Matrix matrix;
+    double cutoff2;
+
+    /// Call `callback(j, shift, vector, distance2)` for all the candidates of
+    /// point `i`, including the ones outside of the cutoff.
+    template <typename Function>
+    void foreach_neighbor(size_t i, Function&& callback) const {
+        const auto* second = candidates.second.data();
+        const auto* shifts = candidates.shifts.data();
+
+        auto point_i = points[i];
+        // consecutive candidates often share the same shift, so we only
+        // compute the cartesian shift vector when it changes
+        auto last_packed = VerletCandidates::pack_shift(CellShift(0, 0, 0));
+        auto shift = CellShift(0, 0, 0);
+        auto shift_vector = Vector{0.0, 0.0, 0.0};
+
+        auto begin = candidates.offsets[i];
+        auto end = candidates.offsets[i + 1];
+        for (auto k = begin; k < end; k++) {
+            auto packed = shifts[k];
+            if (packed != last_packed) {
+                last_packed = packed;
+                shift = VerletCandidates::unpack_shift(packed);
+                auto shift_double = Vector{
+                    static_cast<double>(shift[0]),
+                    static_cast<double>(shift[1]),
+                    static_cast<double>(shift[2]),
+                };
+                shift_vector = shift_double * matrix;
+            }
+
+            auto j = second[k];
+            auto vector = points[j] - point_i + shift_vector;
+            auto distance2 = vector.dot(vector);
+            callback(j, shift, vector, distance2);
+        }
+    }
+
+    /// Call `callback(j, shift, vector, distance2)` for all the candidates of
+    /// point `i` within the cutoff.
+    ///
+    /// This first collects the passing candidates of a chunk in small buffers,
+    /// without branching on the distance check, and only then calls the
+    /// callback on them. Branching directly on the distance check would
+    /// mispredict a lot, since which candidates pass is close to random.
+    template <typename Function>
+    void foreach_pair(size_t i, Function&& callback) const {
+        constexpr size_t CHUNK_SIZE = 128;
+        uint32_t passing_j[CHUNK_SIZE];
+        uint32_t passing_shift[CHUNK_SIZE];
+        Vector passing_vector[CHUNK_SIZE];
+        double passing_distance2[CHUNK_SIZE];
+
+        const auto* second = candidates.second.data();
+        const auto* shifts = candidates.shifts.data();
+
+        auto point_i = points[i];
+        // consecutive candidates often share the same shift, so we only
+        // compute the cartesian shift vector when it changes
+        auto last_packed = VerletCandidates::pack_shift(CellShift(0, 0, 0));
+        auto shift_vector = Vector{0.0, 0.0, 0.0};
+
+        auto begin = candidates.offsets[i];
+        auto end = candidates.offsets[i + 1];
+        for (auto chunk = begin; chunk < end; chunk += CHUNK_SIZE) {
+            auto chunk_end = std::min(end, chunk + CHUNK_SIZE);
+
+            size_t n_passing = 0;
+            for (auto k = chunk; k < chunk_end; k++) {
+                auto packed = shifts[k];
+                if (packed != last_packed) {
+                    last_packed = packed;
+                    auto shift = VerletCandidates::unpack_shift(packed);
+                    auto shift_double = Vector{
+                        static_cast<double>(shift[0]),
+                        static_cast<double>(shift[1]),
+                        static_cast<double>(shift[2]),
+                    };
+                    shift_vector = shift_double * matrix;
+                }
+
+                auto j = second[k];
+                auto vector = points[j] - point_i + shift_vector;
+                auto distance2 = vector.dot(vector);
+
+                // always store the candidate, but only keep it (by moving
+                // to the next slot) if it is within the cutoff
+                passing_j[n_passing] = j;
+                passing_shift[n_passing] = packed;
+                passing_vector[n_passing] = vector;
+                passing_distance2[n_passing] = distance2;
+                n_passing += (distance2 < cutoff2) ? 1 : 0;
+            }
+
+            for (size_t p = 0; p < n_passing; p++) {
+                auto shift = VerletCandidates::unpack_shift(passing_shift[p]);
+                callback(passing_j[p], shift, passing_vector[p], passing_distance2[p]);
+            }
+        }
+    }
+};
+
+} // namespace
 
 // The cached candidates list is an over-complete pair list, sorted by first
 // index. Each call filters candidates with the exact cutoff and the requested
-// shift/vector outputs, using the same two-pass parallel count-then-scatter
-// structure as `cell_list_neighbors`.
+// shift/vector outputs, using a two-pass parallel count-then-write structure
+// similar to `cell_list_neighbors`, which keeps the output sorted.
 void VerletList::filter(
     const Vector* points,
     const BoundingBox& box,
@@ -182,213 +306,116 @@ void VerletList::filter(
     VesinNeighborList& neighbors,
     size_t& output_capacity
 ) {
-    double cutoff_sq = buffers_.options.cutoff * buffers_.options.cutoff;
-    auto n_candidates = buffers_.candidates.length;
+    const auto& candidates = buffers_.candidates;
+    auto n_points = buffers_.ref_points.size();
+    auto n_candidates = candidates.second.size();
+    auto cutoff2 = buffers_.options.cutoff * buffers_.options.cutoff;
 
-    // Precompute the cartesian shift vectors in a fixed table covering shifts
-    // in {-SHIFT_MAX, ..., SHIFT_MAX}^3. The shift range depends on the
-    // cell/cutoff ratio, but a small table covers the common case and replaces
-    // a call to `shift.cartesian(box)` per candidate with a table lookup.
-    // Out-of-range shifts fall back to the call.
-    constexpr int32_t SHIFT_MAX = 3;
-    auto matrix = box.matrix();
-    Vector shift_lookup[2 * SHIFT_MAX + 1][2 * SHIFT_MAX + 1][2 * SHIFT_MAX + 1];
-    for (int32_t sx = 0; sx < 2 * SHIFT_MAX + 1; sx++) {
-        for (int32_t sy = 0; sy < 2 * SHIFT_MAX + 1; sy++) {
-            for (int32_t sz = 0; sz < 2 * SHIFT_MAX + 1; sz++) {
-                auto shift_vec = Vector{
-                    static_cast<double>(sx - SHIFT_MAX),
-                    static_cast<double>(sy - SHIFT_MAX),
-                    static_cast<double>(sz - SHIFT_MAX),
-                };
-                shift_lookup[sx][sy][sz] = shift_vec * matrix;
-            }
+    auto loop = CandidateLoop{points, candidates, box.matrix(), cutoff2};
+
+    // Split the points in tasks with roughly the same number of candidates
+    constexpr size_t CANDIDATES_PER_TASK = 2048;
+    auto points_per_task = std::max<size_t>(1, n_points * CANDIDATES_PER_TASK / std::max<size_t>(1, n_candidates));
+    auto n_tasks = (n_points + points_per_task - 1) / points_per_task;
+
+    auto filter_cost = static_cast<double>(n_candidates) * FILTER_CANDIDATE_COST * candidate_cost_us();
+    auto thread_count = pick_n_threads(filter_cost, 1, max_threads(options, n_tasks));
+
+    auto& pool = ThreadPool::global();
+    auto& pair_offsets = buffers_.pair_offsets;
+    pair_offsets.resize(n_points + 1);
+    pair_offsets[0] = 0;
+
+    // First count the pairs of each point ...
+    pool.run(thread_count, n_tasks, Scheduling::dynamic(1), [&](size_t task, size_t) {
+        auto begin = task * points_per_task;
+        auto end = std::min(n_points, begin + points_per_task);
+        for (size_t i = begin; i < end; i++) {
+            size_t count = 0;
+            loop.foreach_neighbor(i, [&](size_t, const CellShift&, const Vector&, double distance2) {
+                count += (distance2 < cutoff2) ? 1 : 0;
+            });
+            pair_offsets[i + 1] = count;
         }
-    }
-
-    // Count how many candidates pass the cutoff per block in parallel.
-    auto n_points = buffers_.candidate_offsets.size() - 1;
-    auto n_blocks = buffers_.block_points.size() - 1;
-    buffers_.block_counts.resize(n_blocks);
-    buffers_.block_offsets.resize(n_blocks + 1);
-    buffers_.block_overflow.resize(n_blocks);
-    buffers_.block_max_neighbors.resize(n_blocks);
-
-    buffers_.candidates_distances_sq.resize(n_candidates);
-    if (options.return_vectors) {
-        buffers_.candidates_vectors.resize(n_candidates);
-    }
-
-    auto count_block = [&](size_t block, size_t) {
-        auto* pairs = buffers_.candidates.pairs;
-        auto* shifts = buffers_.candidates.shifts;
-
-        buffers_.block_overflow[block] = std::numeric_limits<size_t>::max();
-        buffers_.block_max_neighbors[block] = 0;
-
-        size_t count = 0;
-        for (size_t point = buffers_.block_points[block]; point < buffers_.block_points[block + 1]; point++) {
-            size_t point_count = 0;
-            for (size_t k = buffers_.candidate_offsets[point]; k < buffers_.candidate_offsets[point + 1]; k++) {
-                size_t i = pairs[k][0];
-                size_t j = pairs[k][1];
-                assert(i == point);
-
-                auto* shift = shifts[k];
-                Vector shift_vec;
-                if (shift[0] >= -SHIFT_MAX && shift[0] <= SHIFT_MAX &&
-                    shift[1] >= -SHIFT_MAX && shift[1] <= SHIFT_MAX &&
-                    shift[2] >= -SHIFT_MAX && shift[2] <= SHIFT_MAX)
-                {
-                    shift_vec = shift_lookup[shift[0] + SHIFT_MAX][shift[1] + SHIFT_MAX][shift[2] + SHIFT_MAX];
-                } else {
-                    shift_vec = CellShift(shift).cartesian(box);
-                }
-
-                auto vector = points[j] - points[i] + shift_vec;
-                double distance_sq = vector.dot(vector);
-                buffers_.candidates_distances_sq[k] = distance_sq;
-
-                if (distance_sq < cutoff_sq) {
-                    point_count++;
-                    if (options.return_vectors) {
-                        buffers_.candidates_vectors[k][0] = vector[0];
-                        buffers_.candidates_vectors[k][1] = vector[1];
-                        buffers_.candidates_vectors[k][2] = vector[2];
-                    }
-                }
-            }
-
-            if (options.padded_to > 0 && point_count > options.padded_to) {
-                if (buffers_.block_overflow[block] == std::numeric_limits<size_t>::max()) {
-                    buffers_.block_overflow[block] = point;
-                }
-                buffers_.block_max_neighbors[block] = std::max(buffers_.block_max_neighbors[block], point_count);
-            }
-
-            count += point_count;
-        }
-        buffers_.block_counts[block] = count;
-    };
-
-    auto& thread_pool = ThreadPool::global();
-    auto thread_count = std::max<size_t>(1, static_cast<size_t>(options.n_threads));
-    thread_count = std::min(thread_count, n_blocks);
-
-    // Time the first run to measure the cost of filtering a single candidate on
-    // a single thread. This means the first call to `VerletList::filter()` is
-    // always single, but subsequent calls can pick the best number of threads.
-    //
-    // Because filtering is mostly memory-bound, we can not just measure the
-    // time taken by a small system (which would fit in CPU cache) like we do in
-    // the cell list.
-    auto measuring = buffers_.candidate_cost_us <= 0.0;
-    if (measuring) {
-        thread_count = 1;
-    } else {
-        auto serial_cost = buffers_.candidate_cost_us * static_cast<double>(n_candidates);
-        thread_count = pick_n_threads(serial_cost, 2, thread_count);
-    }
-
-    auto start = std::chrono::steady_clock::now();
-
-    thread_pool.run(thread_count, n_blocks, Scheduling::dynamic(1), count_block);
-
-    if (options.padded_to > 0) {
-        // should already be checked
-        assert(options.full);
-
-        // blocks are in point order, so the first block with an overflow
-        // contains the first point with too many neighbors
-        auto first_block = std::numeric_limits<size_t>::max();
-        size_t max_neighbors = 0;
-        for (size_t block = 0; block < n_blocks; block++) {
-            if (buffers_.block_overflow[block] != std::numeric_limits<size_t>::max()) {
-                if (first_block == std::numeric_limits<size_t>::max()) {
-                    first_block = block;
-                }
-                max_neighbors = std::max(max_neighbors, buffers_.block_max_neighbors[block]);
-            }
-        }
-
-        if (first_block != std::numeric_limits<size_t>::max()) {
-            throw_too_many_neighbors(buffers_.block_overflow[first_block], max_neighbors, n_points, options);
-        }
-
-        // Each point gets exactly `padded_to` slots in the output array, the
-        // ones not used by actual neighbors are filled with padding in the
-        // second pass.
-        for (size_t block = 0; block <= n_blocks; block++) {
-            buffers_.block_offsets[block] = buffers_.block_points[block] * options.padded_to;
-        }
-    } else {
-        // Prefix sum -> write offset of each block in the output array.
-        size_t offset = 0;
-        buffers_.block_offsets[0] = 0;
-        for (size_t block = 0; block < n_blocks; block++) {
-            offset += buffers_.block_counts[block];
-            buffers_.block_offsets[block + 1] = offset;
-        }
-    }
-    auto n_filtered = buffers_.block_offsets[n_blocks];
-    assert(options.padded_to == 0 || n_filtered == n_points * options.padded_to);
-
-    // Allocate output buffers at least as large as the retained capacity,
-    // growing to `n_filtered` when needed.
-    auto growable = cpu::GrowableNeighborList{neighbors, output_capacity, options};
-    growable.reset();
-    growable.grow(n_filtered);
-
-    // Actually fill the output buffers with the passing candidates. Each block
-    // writes to its own pre-computed offset, so no locks are needed.
-    thread_pool.run(thread_count, n_blocks, Scheduling::dynamic(1), [&](size_t block, size_t) {
-        auto out = buffers_.block_offsets[block];
-
-        for (size_t point = buffers_.block_points[block]; point < buffers_.block_points[block + 1]; point++) {
-            for (size_t k = buffers_.candidate_offsets[point]; k < buffers_.candidate_offsets[point + 1]; k++) {
-                auto distance_sq = buffers_.candidates_distances_sq[k];
-
-                if (distance_sq < cutoff_sq) {
-                    assert(out < growable.capacity);
-                    neighbors.pairs[out][0] = buffers_.candidates.pairs[k][0];
-                    neighbors.pairs[out][1] = buffers_.candidates.pairs[k][1];
-                    if (options.return_shifts) {
-                        neighbors.shifts[out][0] = buffers_.candidates.shifts[k][0];
-                        neighbors.shifts[out][1] = buffers_.candidates.shifts[k][1];
-                        neighbors.shifts[out][2] = buffers_.candidates.shifts[k][2];
-                    }
-
-                    if (options.return_distances) {
-                        neighbors.distances[out] = std::sqrt(distance_sq);
-                    }
-
-                    if (options.return_vectors) {
-                        neighbors.vectors[out][0] = buffers_.candidates_vectors[k][0];
-                        neighbors.vectors[out][1] = buffers_.candidates_vectors[k][1];
-                        neighbors.vectors[out][2] = buffers_.candidates_vectors[k][2];
-                    }
-                    out++;
-                }
-            }
-
-            if (options.padded_to > 0) {
-                auto end = (point + 1) * options.padded_to;
-                for (; out < end; out++) {
-                    cpu::set_padding_pair(neighbors, out, point, options);
-                }
-            }
-        }
-
-        assert(out == buffers_.block_offsets[block + 1]);
     });
 
-    if (measuring && n_candidates > 0) {
-        auto elapsed = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - start
-        ).count();
-        buffers_.candidate_cost_us = elapsed / static_cast<double>(n_candidates);
-    }
+    // ... get the write offset of each point ...
+    if (options.padded_to > 0) {
+        assert(options.full);
 
-    neighbors.length = n_filtered;
+        // Each point gets exactly `padded_to` slots in the output array, the
+        // ones not used by actual neighbors are filled with padding when
+        // writing the pairs.
+        auto max_neighbors = *std::max_element(pair_offsets.begin(), pair_offsets.end());
+        if (max_neighbors > options.padded_to) {
+            auto first = std::find_if(pair_offsets.begin(), pair_offsets.end(), [&](size_t count) {
+                return count > options.padded_to;
+            });
+            // `pair_offsets[i + 1]` is the number of neighbors of point `i`
+            auto point = static_cast<size_t>(first - pair_offsets.begin()) - 1;
+            throw_too_many_neighbors(point, max_neighbors, n_points, options);
+        }
+
+        for (size_t i = 0; i <= n_points; i++) {
+            pair_offsets[i] = i * options.padded_to;
+        }
+    } else {
+        inclusive_prefix_sum(pair_offsets, buffers_.partial_sums, thread_count);
+    }
+    auto n_pairs = pair_offsets[n_points];
+
+    // ... allocate output buffers at least as large as the retained capacity,
+    // growing to `n_pairs` when needed ...
+    auto growable = GrowableNeighborList{neighbors, output_capacity, options};
+    growable.reset();
+    growable.grow(n_pairs);
+
+    // ... and actually write the pairs.
+    auto fill_cost = filter_cost + static_cast<double>(n_pairs) * PAIR_COST * candidate_cost_us();
+    thread_count = pick_n_threads(fill_cost, 1, max_threads(options, n_tasks));
+
+    auto* pairs = neighbors.pairs;
+    auto* shifts = neighbors.shifts;
+    auto* distances = neighbors.distances;
+    auto* vectors = neighbors.vectors;
+    pool.run(thread_count, n_tasks, Scheduling::dynamic(1), [&](size_t task, size_t) {
+        auto begin = task * points_per_task;
+        auto end = std::min(n_points, begin + points_per_task);
+        for (size_t i = begin; i < end; i++) {
+            auto offset = pair_offsets[i];
+            loop.foreach_pair(i, [&](size_t j, const CellShift& shift, const Vector& vector, double distance2) {
+                pairs[offset][0] = i;
+                pairs[offset][1] = j;
+
+                if (options.return_shifts) {
+                    shifts[offset][0] = shift[0];
+                    shifts[offset][1] = shift[1];
+                    shifts[offset][2] = shift[2];
+                }
+
+                if (options.return_distances) {
+                    distances[offset] = std::sqrt(distance2);
+                }
+
+                if (options.return_vectors) {
+                    vectors[offset][0] = vector[0];
+                    vectors[offset][1] = vector[1];
+                    vectors[offset][2] = vector[2];
+                }
+
+                offset += 1;
+            });
+
+            // Without padding, the pairs fill the whole range of this point
+            // and this loop does nothing.
+            auto end = pair_offsets[i + 1];
+            assert(options.padded_to > 0 || offset == end);
+            for (; offset < end; offset++) {
+                set_padding_pair(neighbors, offset, i, options);
+            }
+        }
+    });
+
+    neighbors.length = n_pairs;
     output_capacity = growable.capacity;
 }

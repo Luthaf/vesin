@@ -118,6 +118,10 @@ double candidate_cost_us();
 /// Cost of writing out one pair, in units of `candidate_cost_us()`
 constexpr double PAIR_COST = 6.0;
 
+/// Cost of filtering one candidate pair of the Verlet list, in units of
+/// `candidate_cost_us()`
+constexpr double FILTER_CANDIDATE_COST = 3.0;
+
 void cell_list_neighbors(
     const Vector* points,
     size_t n_points,
@@ -256,6 +260,11 @@ public:
     /// Compute all the segments of points to visit to find the neighbors of
     /// the points in `cell`, storing them in `segments`
     void cell_segments(size_t cell, std::vector<CellSegment>& segments) const;
+
+    /// Largest absolute value (in each direction) of the periodic shift
+    /// `CellSegment::cell_shift` of the segments created by `cell_segments()`,
+    /// over all cells.
+    std::array<int32_t, 3> max_segment_shift() const;
 
 private:
     /// Compute the linear index of the cell containing a point at `position`,

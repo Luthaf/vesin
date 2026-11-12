@@ -46,6 +46,7 @@ set(VESIN_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/neighbors.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/cell_list.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/verlet.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/prefix_sum.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/threadpool.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/neighbors.cpp

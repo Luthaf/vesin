@@ -101,6 +101,7 @@ if __name__ == "__main__":
         with open(os.path.join(DIST, "vesin-single-build.cpp"), "w") as output:
             add_version(output)
             merge_files("cpu/threadpool.cpp", output)
+            merge_files("cpu/prefix_sum.cpp", output)
             merge_files("cpu/cell_list.cpp", output)
             merge_files("cpu/verlet.cpp", output)
             merge_files("cpu/neighbors.cpp", output)
@@ -119,6 +120,7 @@ if __name__ == "__main__":
         with open(os.path.join(DIST, "vesin-single-build-nocuda.cpp"), "w") as output:
             add_version(output)
             merge_files("cpu/threadpool.cpp", output)
+            merge_files("cpu/prefix_sum.cpp", output)
             merge_files("cpu/cell_list.cpp", output)
             merge_files("cpu/verlet.cpp", output)
             merge_files("cpu/neighbors.cpp", output)

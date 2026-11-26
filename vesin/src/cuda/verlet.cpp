@@ -105,6 +105,11 @@ VerletCache& VerletCache::operator=(VerletCache&& other) noexcept {
 }
 
 void VerletCache::free_buffers(cudaStream_t stream) {
+    if (this->d_ref_points_ == nullptr && this->d_rebuild_flag_ == nullptr && this->candidates_.device.type != VesinCUDA) {
+        // nothing to free, this is called on every calculation without skin
+        return;
+    }
+
     if (this->candidates_.device.type == VesinCUDA) {
         vesin::cuda::free_neighbors(this->candidates_);
     }

@@ -46,6 +46,18 @@ static bool is_device_ptr(const std::optional<cudaPointerAttributes>& maybe_attr
     }
 }
 
+/// Check that `ptr` points to CUDA device memory, and return the id of the
+/// corresponding device. This only queries the pointer attributes once.
+static int32_t check_device_ptr(const void* ptr, const char* name) {
+    auto maybe_attr = get_ptr_attributes(ptr);
+    if (!is_device_ptr(maybe_attr, name)) {
+        throw std::runtime_error(
+            "`" + std::string(name) + "` pointer is not allocated on a CUDA device"
+        );
+    }
+    return maybe_attr->device;
+}
+
 static int32_t get_device_id(const void* ptr) {
     if (ptr == nullptr) {
         return -1;
@@ -394,25 +406,13 @@ void vesin::cuda::neighbors(
         }
     }
 
-    // check that all pointers are are device pointers
-    if (!is_device_ptr(get_ptr_attributes(d_points), "points")) {
-        throw std::runtime_error("`points` pointer is not allocated on a CUDA device");
-    }
-
-    if (!is_device_ptr(get_ptr_attributes(d_box), "box")) {
-        throw std::runtime_error("`box` pointer is not allocated on a CUDA device");
-    }
-
-    if (!is_device_ptr(get_ptr_attributes(d_periodic), "periodic")) {
-        throw std::runtime_error("`periodic` pointer is not allocated on a CUDA device");
-    }
-
-    auto device_id = get_device_id(d_points);
-    if (device_id != get_device_id(d_box)) {
+    // check that all pointers are device pointers, on the same device
+    auto device_id = check_device_ptr(d_points, "points");
+    if (device_id != check_device_ptr(d_box, "box")) {
         throw std::runtime_error("`points` and `box` do not exist on the same device");
     }
 
-    if (device_id != get_device_id(d_periodic)) {
+    if (device_id != check_device_ptr(d_periodic, "periodic")) {
         throw std::runtime_error("`points` and `periodic` do not exist on the same device");
     }
 

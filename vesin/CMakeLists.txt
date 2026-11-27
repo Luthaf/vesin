@@ -107,7 +107,7 @@ else()
     FetchContent_Declare(
         gpulite
         GIT_REPOSITORY https://github.com/metatensor/gpu-lite.git
-        GIT_TAG 85e52bdc56182900734776094a4c1e45b8117a85 # mts-v1.3.2
+        GIT_TAG 3822063cc81a36b76e3300d5e42f59f7ca65b83d
         EXCLUDE_FROM_ALL
     )
 endif()

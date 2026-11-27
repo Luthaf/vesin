@@ -1,70 +1,9 @@
 #include "cell_list.cuh"
+#include "geometry.cuh"
 
 // Cell list neighbor finding: bin particles into cells, then search neighboring cells.
 // Particles are sorted by cell for memory coalescing. Multiple threads per particle
 // cooperate on neighbor search. Output buffering reduces atomic contention.
-
-__device__ inline size_t atomicAdd_size_t(size_t* address, size_t val) {
-    auto* address_as_ull = reinterpret_cast<uint64*>(address);
-    return static_cast<size_t>(atomicAdd(address_as_ull, static_cast<uint64>(val)));
-}
-
-// Vector math helpers for double3
-__device__ inline double3 operator-(const double3& a, const double3& b) {
-    return make_double3(a.x - b.x, a.y - b.y, a.z - b.z);
-}
-
-__device__ inline double dot3(const double3& a, const double3& b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-__device__ inline double3 cross3(const double3& a, const double3& b) {
-    return make_double3(
-        a.y * b.z - a.z * b.y,
-        a.z * b.x - a.x * b.z,
-        a.x * b.y - a.y * b.x
-    );
-}
-
-__device__ inline double norm3(const double3& v) {
-    return sqrt(dot3(v, v));
-}
-
-__device__ inline double3 normalize3(const double3& v) {
-    double n = norm3(v);
-    return make_double3(v.x / n, v.y / n, v.z / n);
-}
-
-__device__ void invert_matrix(const double3 box[3], double3 inverse[3]) {
-    double a = box[0].x;
-    double b = box[0].y;
-    double c = box[0].z;
-    double d = box[1].x;
-    double e = box[1].y;
-    double f = box[1].z;
-    double g = box[2].x;
-    double h = box[2].y;
-    double i = box[2].z;
-
-    double det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-    double invdet = 1.0 / det;
-
-    inverse[0] = make_double3(
-        (e * i - f * h) * invdet,
-        (c * h - b * i) * invdet,
-        (b * f - c * e) * invdet
-    );
-    inverse[1] = make_double3(
-        (f * g - d * i) * invdet,
-        (a * i - c * g) * invdet,
-        (c * d - a * f) * invdet
-    );
-    inverse[2] = make_double3(
-        (d * h - e * g) * invdet,
-        (b * g - a * h) * invdet,
-        (a * e - b * d) * invdet
-    );
-}
 
 __device__ const double BOUNDING_BOX_MAX = 1e300;
 __device__ const double BOUNDING_BOX_MIN = -1e300;
@@ -205,6 +144,18 @@ __global__ void reduce_bounding_box(
     }
 }
 
+// -------------------------------------------------------------------------- //
+// Cell grid and search stencil
+//
+// Points are sorted by cell, with the cells in row-major order (x varies
+// fastest). A run of consecutive cells along x is then also a contiguous range
+// of sorted points, and the search stencil is stored as a list of rows: each
+// row covers the offsets `(dx, dy, dz)` with `dx_min <= dx <= dx_max`, for a
+// given `(dy, dz)`. Visiting a row around a cell is a scan over one contiguous
+// range of points, or a few of them when the row wraps around the periodic
+// boundaries. See `CellList` in cpu/cell_list.hpp for more details, this
+// follows the same logic.
+// -------------------------------------------------------------------------- //
 
 // True when no point of the cell `(dx, dy, dz)` cells away can be within the
 // cutoff of any point of the cell at the origin, so the whole cell can be
@@ -220,33 +171,33 @@ __global__ void reduce_bounding_box(
 // `gap > 0 && gap^2 >= cutoff^2 * |v|^2`, which needs no square root. The cell
 // itself (`v == 0`) always passes.
 __device__ inline bool cell_offset_out_of_reach(
-    const double3& cell_a,
-    const double3& cell_b,
-    const double3& cell_c,
+    const double3 cell_vectors[3],
     int32 dx,
     int32 dy,
     int32 dz,
     double cutoff2
 ) {
+    const double3& a = cell_vectors[0];
+    const double3& b = cell_vectors[1];
+    const double3& c = cell_vectors[2];
     double3 v = make_double3(
-        cell_a.x * dx + cell_b.x * dy + cell_c.x * dz,
-        cell_a.y * dx + cell_b.y * dy + cell_c.y * dz,
-        cell_a.z * dx + cell_b.z * dy + cell_c.z * dz
+        a.x * dx + b.x * dy + c.x * dz,
+        a.y * dx + b.y * dy + c.y * dz,
+        a.z * dx + b.z * dy + c.z * dz
     );
 
-    double v2 = dot3(v, v);
-    double reach = abs(dot3(cell_a, v)) + abs(dot3(cell_b, v)) + abs(dot3(cell_c, v));
+    double v2 = dot(v, v);
+    double reach = abs(dot(a, v)) + abs(dot(b, v)) + abs(dot(c, v));
     double gap = v2 - reach;
 
     return gap > 0.0 && gap * gap >= cutoff2 * v2;
 }
 
-// Shrink `n_cells` until the three dimensions multiply to `max_cells` or less,
-// and return that product.
-__device__ inline double fit_cells_in_budget(double n_cells[3], double max_cells) {
+// Shrink `n_cells` until the three dimensions multiply to `max_cells` or less.
+__device__ inline void fit_cells_in_budget(double n_cells[3], double max_cells) {
     double total = n_cells[0] * n_cells[1] * n_cells[2];
     if (total <= max_cells) {
-        return total;
+        return;
     }
 
     // Scale all three at once to get close in one step,
@@ -274,235 +225,474 @@ __device__ inline double fit_cells_in_budget(double n_cells[3], double max_cells
         n_cells[largest] -= 1.0;
         total = n_cells[0] * n_cells[1] * n_cells[2];
     }
-
-    return total;
 }
 
-__global__ void compute_cell_grid_params(
+// Division rounding towards negative infinity, for `b > 0`
+__device__ inline int32 floor_div(int32 a, int32 b) {
+    int32 quotient = a / b;
+    if (a % b < 0) {
+        quotient -= 1;
+    }
+    return quotient;
+}
+
+// One possible cell grid, as considered by `compute_cell_grid`
+struct GridCandidate {
+    int32 n_cells[3];
+    int32 n_search[3];
+    // Cartesian vector spanning one cell along each grid direction
+    double3 cell_vectors[3];
+    // Can we use `cell_offset_out_of_reach` with `cell_vectors`?
+    bool can_prune;
+};
+
+// The stencil rows are picked among the "candidate rows": all the `(dy, dz)` in
+// `[-n_search_y, n_search_y] x [-n_search_z, n_search_z]`, with `dy` varying
+// fastest. For a half list, only one of `{offset, -offset}` is kept, the one
+// whose last non-zero component is positive in `(x, y, z)` order. Rows with
+// `dz > 0` or `dz == 0 && dy > 0` are kept entirely, and the row `dy == dz ==
+// 0` only for `dx >= 0` (the cell itself is visited starting after the current
+// point). With the ordering above, these are all the candidate rows starting
+// at `(dy, dz) = (0, 0)`.
+//
+// This uses the same convention as `make_grid()` in cpu/cell_list.cpp.
+__device__ inline int64 first_candidate_row(const int32 n_search[3], bool full_list) {
+    if (full_list) {
+        return 0;
+    }
+    int64 n_y = 2 * static_cast<int64>(n_search[1]) + 1;
+    return static_cast<int64>(n_search[2]) * n_y + n_search[1];
+}
+
+__device__ inline int64 end_candidate_rows(const int32 n_search[3]) {
+    int64 n_y = 2 * static_cast<int64>(n_search[1]) + 1;
+    int64 n_z = 2 * static_cast<int64>(n_search[2]) + 1;
+    return n_y * n_z;
+}
+
+// Get the candidate row with the given index, i.e. the smallest range of `dx`
+// containing all the cells in reach. Returns false if none of the cells of this
+// row are in reach.
+__device__ inline bool candidate_row(
+    const GridCandidate& grid,
+    int64 index,
+    bool full_list,
+    double cutoff2,
+    int32 row[4]
+) {
+    int64 n_y = 2 * static_cast<int64>(grid.n_search[1]) + 1;
+    int32 dy = static_cast<int32>(index % n_y) - grid.n_search[1];
+    int32 dz = static_cast<int32>(index / n_y) - grid.n_search[2];
+
+    int32 dx_min = -grid.n_search[0];
+    int32 dx_max = grid.n_search[0];
+    if (grid.can_prune) {
+        while (dx_min <= dx_max && cell_offset_out_of_reach(grid.cell_vectors, dx_min, dy, dz, cutoff2)) {
+            dx_min += 1;
+        }
+
+        if (dx_min > dx_max) {
+            return false;
+        }
+
+        while (dx_max > dx_min && cell_offset_out_of_reach(grid.cell_vectors, dx_max, dy, dz, cutoff2)) {
+            dx_max -= 1;
+        }
+    }
+
+    if (!full_list && dy == 0 && dz == 0) {
+        // the offset 0 is always in reach, so `dx_min <= 0 <= dx_max`
+        dx_min = 0;
+    }
+
+    row[0] = dy;
+    row[1] = dz;
+    row[2] = dx_min;
+    row[3] = dx_max;
+    return true;
+}
+
+// Above this many evaluations of `cell_offset_out_of_reach` for a single grid,
+// `compute_cell_grid` does not try to prune the stencil. This only happens for
+// boxes much thinner than the cutoff, where the stencil is mostly made of
+// periodic images anyway.
+#define VESIN_MAX_PRUNING_CHECKS 4194304
+
+// Most cells across one cutoff tried by `compute_cell_grid`, which also limits
+// the size of the search stencil.
+#define VESIN_MAX_CELLS_PER_CUTOFF 6
+
+// Fill `candidate` with the grid for `cells_per_cutoff` cells across one
+// cutoff. Returns the number of candidate rows for this grid.
+__device__ inline int64 make_grid_candidate(
+    GridCandidate& candidate,
+    const double3 box_rows[3],
+    const double face_distances[3],
+    const bool periodic[3],
+    int32 n_periodic,
+    double cutoff,
+    double max_cells,
+    int32 cells_per_cutoff,
+    bool full_list
+) {
+    double n_cells[3];
+    for (int32 dim = 0; dim < 3; dim++) {
+        // Refining a non-periodic direction under mixed periodicity buys
+        // nothing: `n_search` there is widened below to cover the whole extent
+        // regardless, so a finer grid sweeps the same points in more cells.
+        int32 dim_cells_per_cutoff = cells_per_cutoff;
+        if (n_periodic > 0 && n_periodic < 3 && !periodic[dim]) {
+            dim_cells_per_cutoff = 1;
+        }
+
+        double count = floor(dim_cells_per_cutoff * face_distances[dim] / cutoff);
+        n_cells[dim] = min(max(count, 1.0), max_cells);
+    }
+
+    fit_cells_in_budget(n_cells, max_cells);
+
+    for (int32 dim = 0; dim < 3; dim++) {
+        // `max_cells` is at most 2^21, so this fits in an `int32`
+        candidate.n_cells[dim] = static_cast<int32>(n_cells[dim]);
+
+        // number of cells to search in each direction to make sure all
+        // possible pairs below the cutoff are accounted for.
+        double n_search = ceil(cutoff * n_cells[dim] / face_distances[dim]);
+        // Clamp this to keep the integer arithmetic below from overflowing,
+        // such a stencil can not be used anyway.
+        candidate.n_search[dim] = static_cast<int32>(min(max(n_search, 1.0), 1e6));
+
+        if (!periodic[dim]) {
+            // A non-periodic direction never searches past its own extent, so
+            // we can reduce the search size.
+            int32 extent = candidate.n_cells[dim] - 1;
+            candidate.n_search[dim] = (n_periodic > 0) ? extent : min(candidate.n_search[dim], extent);
+        }
+    }
+
+    // Cells are only all the same parallelepiped when every direction wraps the
+    // same way; under mixed periodicity the non-periodic directions are
+    // searched to their full extent instead.
+    candidate.can_prune = (n_periodic == 3 || n_periodic == 0);
+    for (int32 dim = 0; dim < 3; dim++) {
+        if (n_periodic == 3) {
+            double scale = 1.0 / candidate.n_cells[dim];
+            candidate.cell_vectors[dim] = make_double3(
+                box_rows[dim].x * scale,
+                box_rows[dim].y * scale,
+                box_rows[dim].z * scale
+            );
+        } else {
+            candidate.cell_vectors[dim] = make_double3(0.0, 0.0, 0.0);
+        }
+    }
+
+    if (n_periodic == 0) {
+        candidate.cell_vectors[0].x = face_distances[0] / candidate.n_cells[0];
+        candidate.cell_vectors[1].y = face_distances[1] / candidate.n_cells[1];
+        candidate.cell_vectors[2].z = face_distances[2] / candidate.n_cells[2];
+    }
+
+    auto n_rows = end_candidate_rows(candidate.n_search) - first_candidate_row(candidate.n_search, full_list);
+    auto n_checks = n_rows * (2 * static_cast<int64>(candidate.n_search[0]) + 1);
+    if (n_checks > VESIN_MAX_PRUNING_CHECKS) {
+        candidate.can_prune = false;
+    }
+
+    return n_rows;
+}
+
+__device__ inline bool same_key(const VesinCudaCellGridKey& a, const VesinCudaCellGridKey& b) {
+    for (int32 i = 0; i < 9; i++) {
+        if (a.box[i] != b.box[i]) {
+            return false;
+        }
+    }
+
+    for (int32 i = 0; i < 3; i++) {
+        if (a.extent[i] != b.extent[i] || a.periodic[i] != b.periodic[i]) {
+            return false;
+        }
+    }
+
+    return a.cutoff == b.cutoff
+        && a.n_points == b.n_points
+        && a.max_cells == b.max_cells
+        && a.full_list == b.full_list;
+}
+
+__global__ void compute_cell_grid(
     const double box[3][3],
     const bool periodic[3],
     double cutoff,
     size_t n_points,
     size_t max_cells,
-    double cell_visit_cost,
-    double inv_box[3][3],
-    int32* __restrict__ n_cells,
-    int32* __restrict__ n_search,
-    int32* __restrict__ n_cells_total,
+    bool full_list,
+    VesinCudaCellGridKey* __restrict__ key,
     double* __restrict__ face_distances,
-    bool* __restrict__ cell_out_of_reach
+    VesinCudaCellGridInfo* __restrict__ grid_info,
+    int32* __restrict__ stencil_rows
 ) {
     if (blockIdx.x != 0) {
         return;
     }
 
-    // The grid is picked by a single thread and handed to the rest of the block
-    // through shared memory.
-    __shared__ double shared_cell_vectors[9];
-    __shared__ int32 shared_n_search[3];
+    // Values shared by the whole block. Each of these is written in one phase
+    // of the kernel and read in later ones.
+    __shared__ bool reuse_grid;
+    __shared__ double3 box_rows[3];
+    __shared__ double faces[3];
+    __shared__ int32 n_periodic;
 
-    // Only one thread picks the grid; the rest wait, then fill the offset mask
-    // together at the end.
+    // All the grids we consider, with `VESIN_MAX_CELLS_PER_CUTOFF` cells
+    // across one cutoff or less, and the size of their stencil.
+    __shared__ GridCandidate candidates[VESIN_MAX_CELLS_PER_CUTOFF];
+    __shared__ int64 candidate_first_row[VESIN_MAX_CELLS_PER_CUTOFF];
+    __shared__ int64 candidate_n_rows[VESIN_MAX_CELLS_PER_CUTOFF];
+    __shared__ int32 stencil_n_rows[VESIN_MAX_CELLS_PER_CUTOFF];
+    __shared__ uint64 stencil_width[VESIN_MAX_CELLS_PER_CUTOFF];
+    // number of entries in `candidates` to actually consider
+    __shared__ int32 n_candidates;
+
+    __shared__ int32 best;
+    __shared__ bool best_implicit;
+
+    __shared__ int32 warp_totals[VESIN_GRID_PARAMS_BLOCK / 32];
+
     if (threadIdx.x == 0) {
-        // Normalize non-periodic box directions like the CPU BoundingBox logic,
-        // then use the normalized matrix for inverse and distance calculations.
+        VesinCudaCellGridKey current = {};
+        for (int32 i = 0; i < 3; i++) {
+            for (int32 j = 0; j < 3; j++) {
+                current.box[3 * i + j] = box[i][j];
+            }
+            current.periodic[i] = periodic[i] ? 1 : 0;
+            // for non-periodic directions, this is the extent of the bounding
+            // box computed by `compute_bounding_box`
+            current.extent[i] = periodic[i] ? 0.0 : face_distances[i];
+        }
+        current.cutoff = cutoff;
+        current.n_points = static_cast<uint64>(n_points);
+        current.max_cells = static_cast<uint64>(max_cells);
+        current.full_list = full_list ? 1 : 0;
+        current.valid = 1;
+
+        reuse_grid = key->valid == 1 && same_key(*key, current);
+        if (!reuse_grid) {
+            *key = current;
+        }
+    }
+    __syncthreads();
+
+    if (reuse_grid) {
+        // nothing changed since the last call, `grid_info` and
+        // `stencil_rows` are still valid
+        return;
+    }
+
+    if (threadIdx.x == 0) {
+        // Use the same regularized box as `analyze_box` in bruteforce.cu, which
+        // also computes the inverse of this matrix used by `assign_cell_indices`.
         double3 rows[3] = {
             make_double3(box[0][0], box[0][1], box[0][2]),
             make_double3(box[1][0], box[1][1], box[1][2]),
             make_double3(box[2][0], box[2][1], box[2][2]),
         };
+        regularize_box(rows, periodic);
 
-        int32 n_periodic = 0;
-        int32 periodic_idx_1 = -1;
-        int32 periodic_idx_2 = -1;
-        for (int32 d = 0; d < 3; d++) {
-            if (periodic[d]) {
-                n_periodic += 1;
-                if (periodic_idx_1 == -1) {
-                    periodic_idx_1 = d;
-                } else if (periodic_idx_2 == -1) {
-                    periodic_idx_2 = d;
-                }
-            }
-        }
-
-        if (n_periodic == 0) {
-            rows[0] = make_double3(1.0, 0.0, 0.0);
-            rows[1] = make_double3(0.0, 1.0, 0.0);
-            rows[2] = make_double3(0.0, 0.0, 1.0);
-        } else if (n_periodic == 1) {
-            double3 a = rows[periodic_idx_1];
-            double3 b = make_double3(0.0, 1.0, 0.0);
-            if (abs(dot3(normalize3(a), b)) > 0.9) {
-                b = make_double3(0.0, 0.0, 1.0);
-            }
-            double3 c = normalize3(cross3(a, b));
-            b = normalize3(cross3(c, a));
-
-            rows[(periodic_idx_1 + 1) % 3] = b;
-            rows[(periodic_idx_1 + 2) % 3] = c;
-        } else if (n_periodic == 2) {
-            double3 a = rows[periodic_idx_1];
-            double3 b = rows[periodic_idx_2];
-            double3 c = normalize3(cross3(a, b));
-            rows[3 - periodic_idx_1 - periodic_idx_2] = c;
-        }
-
-        // Inverse box matrix
-        invert_matrix(rows, reinterpret_cast<double3(*)>(inv_box));
-
-        // Box vectors
-        double va[3] = {rows[0].x, rows[0].y, rows[0].z};
-        double vb[3] = {rows[1].x, rows[1].y, rows[1].z};
-        double vc[3] = {rows[2].x, rows[2].y, rows[2].z};
-
-        // Cross products for face normals
-        double bc[3] = {vb[1] * vc[2] - vb[2] * vc[1], vb[2] * vc[0] - vb[0] * vc[2], vb[0] * vc[1] - vb[1] * vc[0]};
-        double ca[3] = {vc[1] * va[2] - vc[2] * va[1], vc[2] * va[0] - vc[0] * va[2], vc[0] * va[1] - vc[1] * va[0]};
-        double ab[3] = {va[1] * vb[2] - va[2] * vb[1], va[2] * vb[0] - va[0] * vb[2], va[0] * vb[1] - va[1] * vb[0]};
-
-        double bc_norm = sqrt(bc[0] * bc[0] + bc[1] * bc[1] + bc[2] * bc[2]);
-        double ca_norm = sqrt(ca[0] * ca[0] + ca[1] * ca[1] + ca[2] * ca[2]);
-        double ab_norm = sqrt(ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2]);
-
-        // Compute the distances between opposite faces
         // For non-periodic directions, `face_distances` already contains the
         // bounding box extent (with 1% margin) computed by `compute_bounding_box`
-        if (periodic[0]) {
-            face_distances[0] = abs(va[0] * bc[0] + va[1] * bc[1] + va[2] * bc[2]) / bc_norm;
-        }
+        double distances[3];
+        distances_between_faces(rows, distances);
 
-        if (periodic[1]) {
-            face_distances[1] = abs(vb[0] * ca[0] + vb[1] * ca[1] + vb[2] * ca[2]) / ca_norm;
-        }
-
-        if (periodic[2]) {
-            face_distances[2] = abs(vc[0] * ab[0] + vc[1] * ab[1] + vc[2] * ab[2]) / ab_norm;
-        }
-
-        // Pick how many cells to put across one cutoff.
-        //
-        // Cells one cutoff wide is the textbook choice, but then the search sweeps
-        // a 3x3x3 block of them, i.e. (3 * cutoff)^3 of volume, where the cutoff
-        // sphere only occupies (4 pi / 3) * cutoff^3 -- a factor of 6.4 more
-        // candidate pairs than there are neighbors to find. Splitting each cutoff
-        // into `k` cells brings the swept span per dimension down from 3 * cutoff
-        // towards the (2 + 1/k) * cutoff floor, at the price of (2k+1)^3 cell
-        // visits instead of 27.
-        //
-        // That trade only pays off when the cells hold enough atoms for the
-        // candidates to dominate the cell visits. Minimising
-        //
-        //     cost(k) = atoms_per_cell * (2 + 1/k)^3 + cell_visit_cost * (2k+1)^3
-        //
-        // over k gives k = (atoms_per_cell / (2 * cell_visit_cost))^(1/4), where
-        // `atoms_per_cell` is measured on the one-cell-per-cutoff grid.
-        auto atoms_per_cell = (double)n_points;
-        for (int32 dim = 0; dim < 3; dim++) {
-            double count = floor(face_distances[dim] / cutoff);
-            count = min(max(count, 1.0), (double)max_cells);
-            atoms_per_cell /= count;
-        }
-
-        double k = sqrt(sqrt(atoms_per_cell / (2.0 * cell_visit_cost)));
-
-        // Cap cells_per_cutoff to 6, to prevent having too many cells to search in
-        // extreme cases.
-        int32 cells_per_cutoff = max(1, min((int32)round(k), 6));
-
-        // Number of cells to put in each dimension.
-        double n_cells_per_dim[3];
-        for (int32 dim = 0; dim < 3; dim++) {
-            // Refining a non-periodic dimension under mixed periodicity buys
-            // nothing: `n_search` there is widened below to cover the whole extent
-            // regardless, so a finer grid sweeps the same atoms in more cells.
-            int32 dim_cells_per_cutoff = cells_per_cutoff;
-            if (n_periodic > 0 && n_periodic < 3 && !periodic[dim]) {
-                dim_cells_per_cutoff = 1;
+        int32 periodic_count = 0;
+        for (int32 d = 0; d < 3; d++) {
+            if (periodic[d]) {
+                face_distances[d] = distances[d];
+                periodic_count += 1;
             }
-
-            double count = floor(dim_cells_per_cutoff * face_distances[dim] / cutoff);
-            n_cells_per_dim[dim] = min(max(count, 1.0), (double)max_cells);
+            box_rows[d] = rows[d];
+            faces[d] = face_distances[d];
         }
-
-        double total = fit_cells_in_budget(n_cells_per_dim, (double)max_cells);
-
-        // `max_cells` is at most 2^21, so both the per-dimension counts and the
-        // total fit in an `int` by this point.
-        n_cells[0] = (int32)n_cells_per_dim[0];
-        n_cells[1] = (int32)n_cells_per_dim[1];
-        n_cells[2] = (int32)n_cells_per_dim[2];
-        n_cells_total[0] = (int32)total;
-
-        // Compute search range - how many cells to search in each direction
-        // When cells are larger than cutoff, we need to search more cells
-        for (int32 dim = 0; dim < 3; dim++) {
-            double cell_size = face_distances[dim] / n_cells[dim];
-            n_search[dim] = max(1, (int32)ceil(cutoff / cell_size));
-
-            if (!periodic[dim]) {
-                // A non-periodic direction never searches past its own extent, so
-                // we can reduce the search size.
-                int32 extent = n_cells[dim] - 1;
-                n_search[dim] = (n_periodic > 0) ? extent : min(n_search[dim], extent);
-            }
-        }
-
-        // Cartesian vector spanning one cell along each grid direction, used
-        // just below to decide which cell offsets are out of reach.
-        for (int32 i = 0; i < 9; i++) {
-            shared_cell_vectors[i] = 0.0;
-        }
-
-        if (n_periodic == 3) {
-            for (int32 dim = 0; dim < 3; dim++) {
-                double scale = 1.0 / n_cells[dim];
-                shared_cell_vectors[3 * dim + 0] = rows[dim].x * scale;
-                shared_cell_vectors[3 * dim + 1] = rows[dim].y * scale;
-                shared_cell_vectors[3 * dim + 2] = rows[dim].z * scale;
-            }
-        } else if (n_periodic == 0) {
-            for (int32 dim = 0; dim < 3; dim++) {
-                shared_cell_vectors[3 * dim + dim] = face_distances[dim] / n_cells[dim];
-            }
-        }
-
-        for (int32 i = 0; i < 3; i++) {
-            shared_n_search[i] = n_search[i];
-        }
+        n_periodic = periodic_count;
     }
-
     __syncthreads();
 
-    // Evaluate `cell_offset_out_of_reach` once per cell offset, into a mask
-    // that `traverse_neighbors` reads back as a single bool per offset.
-    auto cell_a = make_double3(shared_cell_vectors[0], shared_cell_vectors[1], shared_cell_vectors[2]);
-    auto cell_b = make_double3(shared_cell_vectors[3], shared_cell_vectors[4], shared_cell_vectors[5]);
-    auto cell_c = make_double3(shared_cell_vectors[6], shared_cell_vectors[7], shared_cell_vectors[8]);
+    // Pick how many cells to put across one cutoff.
+    //
+    // Cells one cutoff wide is the textbook choice, but then the search sweeps
+    // a 3x3x3 block of them, i.e. (3 * cutoff)^3 of volume, where the cutoff
+    // sphere only occupies (4 pi / 3) * cutoff^3 -- a factor of 6.4 more
+    // candidate pairs than there are neighbors to find. Splitting each cutoff
+    // into `k` cells brings the swept volume down towards the sphere, at the
+    // price of visiting more rows of the stencil around every point. We try all
+    // values of `k` up to `VESIN_MAX_CELLS_PER_CUTOFF`, and pick the cheapest
+    // one according to a simple cost model: `row_cost` is the cost of visiting
+    // one range of contiguous points, in units of the cost of checking one
+    // candidate pair.
+    //
+    // This follows `pick_grid()` in cpu/cell_list.cpp, but builds all the
+    // grids at once, since a single GPU thread is very slow.
+    double cutoff2 = cutoff * cutoff;
+    if (threadIdx.x < VESIN_MAX_CELLS_PER_CUTOFF) {
+        auto i = static_cast<int32>(threadIdx.x);
+        auto n_rows = make_grid_candidate(
+            candidates[i],
+            box_rows,
+            faces,
+            periodic,
+            n_periodic,
+            cutoff,
+            static_cast<double>(max_cells),
+            /*cells_per_cutoff=*/i + 1,
+            full_list
+        );
+        candidate_first_row[i] = first_candidate_row(candidates[i].n_search, full_list);
+        candidate_n_rows[i] = n_rows;
+        stencil_n_rows[i] = 0;
+        stencil_width[i] = 0;
+    }
+    __syncthreads();
 
-    bool can_prune_offsets = (cell_a.x != 0.0) || (cell_a.y != 0.0) || (cell_a.z != 0.0);
+    if (threadIdx.x == 0) {
+        // The grids get finer with `k`, and have more stencil rows. We can only
+        // use the ones with few enough rows to store them.
+        int32 count = 0;
+        for (int32 i = 0; i < VESIN_MAX_CELLS_PER_CUTOFF; i++) {
+            if (candidate_n_rows[i] > VESIN_MAX_STENCIL_ROWS) {
+                break;
+            }
+            count += 1;
+        }
 
-    int64 n_x = 2 * shared_n_search[0] + 1;
-    int64 n_y = 2 * shared_n_search[1] + 1;
-    int64 n_z = 2 * shared_n_search[2] + 1;
-    int64 n_offsets = n_x * n_y * n_z;
+        n_candidates = count;
+        best = 0;
+        // If even the first grid has too many rows, we'll generate them on the
+        // fly instead
+        best_implicit = (count == 0);
+    }
+    __syncthreads();
 
-    if (n_offsets > VESIN_MAX_OUT_OF_REACH_MASK) {
+    // Look at all candidate rows of all the grids to get the size of their
+    // stencil.
+    int64 total_rows = 0;
+    for (int32 i = 0; i < n_candidates; i++) {
+        total_rows += candidate_n_rows[i];
+    }
+
+    for (int64 flat = threadIdx.x; flat < total_rows; flat += blockDim.x) {
+        int32 i = 0;
+        int64 index = flat;
+        while (index >= candidate_n_rows[i]) {
+            index -= candidate_n_rows[i];
+            i += 1;
+        }
+
+        int32 row[4];
+        if (candidate_row(candidates[i], candidate_first_row[i] + index, full_list, cutoff2, row)) {
+            atomicAdd(&stencil_n_rows[i], 1);
+            atomicAdd(&stencil_width[i], static_cast<uint64>(row[3] - row[2] + 1));
+        }
+    }
+    __syncthreads();
+
+    // Pick the cheapest grid. Like `pick_grid()` in cpu/cell_list.cpp, this
+    // looks at all of them instead of stopping at the first one that is not
+    // cheaper than the previous: for boxes not much larger than the cutoff,
+    // rounding the number of cells can give the same grid for consecutive
+    // values of `k`, and finer grids are still cheaper.
+    if (threadIdx.x == 0 && n_candidates > 0) {
+        double best_cost = 0.0;
+        for (int32 i = 0; i < n_candidates; i++) {
+            const auto& candidate = candidates[i];
+            double total_cells = static_cast<double>(candidate.n_cells[0])
+                               * static_cast<double>(candidate.n_cells[1])
+                               * static_cast<double>(candidate.n_cells[2]);
+            double points_per_cell = static_cast<double>(n_points) / total_cells;
+
+            // A row crossing the periodic boundary along x is split in multiple
+            // ranges of points, on average `(width - 1) / n_cells_x` more than
+            // one.
+            auto n_rows = static_cast<double>(stencil_n_rows[i]);
+            auto width = static_cast<double>(stencil_width[i]);
+            double segments = n_rows;
+            if (periodic[0]) {
+                segments += (width - n_rows) / static_cast<double>(candidate.n_cells[0]);
+            }
+
+            // Cost of visiting one row of the search stencil around one point
+            // (i.e. one contiguous range of candidates), relative to the cost
+            // of evaluating one candidate pair. Picked empirically with a sweep
+            // over a few boxes and cutoffs, with `VESIN_MAX_CELLS_PER_CUTOFF=6`
+            // and `VESIN_MAX_STENCIL_ROWS=16384`.
+            static constexpr double ROW_VISIT_COST = 15.0;
+
+            // strictly smaller, to prefer coarser grids when they cost the same
+            double cost = width * points_per_cell + ROW_VISIT_COST * segments;
+            if (i == 0 || cost < best_cost) {
+                best_cost = cost;
+                best = i;
+            }
+        }
+    }
+    __syncthreads();
+
+    const auto& grid = candidates[best];
+    if (threadIdx.x == 0) {
+        for (int32 dim = 0; dim < 3; dim++) {
+            grid_info->n_cells[dim] = grid.n_cells[dim];
+            grid_info->n_search[dim] = grid.n_search[dim];
+        }
+        grid_info->implicit_rows = best_implicit ? 1 : 0;
+    }
+
+    int64 first = first_candidate_row(grid.n_search, full_list);
+    int64 end = end_candidate_rows(grid.n_search);
+    if (best_implicit) {
+        if (threadIdx.x == 0) {
+            grid_info->n_rows = static_cast<int32>(min(end - first, static_cast<int64>(0x7fffffff)));
+        }
         return;
     }
 
-    double cutoff2 = cutoff * cutoff;
-    for (int64 i = threadIdx.x; i < n_offsets; i += blockDim.x) {
-        if (!can_prune_offsets) {
-            cell_out_of_reach[i] = false;
-            continue;
+    // Write the rows of the stencil, in the same order as the candidate rows.
+    // This is a block-wide stream compaction.
+    int32 lane = static_cast<int32>(threadIdx.x) % 32;
+    int32 warp = static_cast<int32>(threadIdx.x) / 32;
+    int32 n_warps = static_cast<int32>(blockDim.x) / 32;
+    int32 written = 0;
+    for (int64 start = first; start < end; start += blockDim.x) {
+        int64 index = start + threadIdx.x;
+        int32 row[4];
+        bool keep = index < end && candidate_row(grid, index, full_list, cutoff2, row);
+
+        uint32 ballot = __ballot_sync(0xffffffff, static_cast<int32>(keep));
+        if (lane == 0) {
+            warp_totals[warp] = __popc(ballot);
         }
+        __syncthreads();
 
-        int32 dx = (int32)(i % n_x) - shared_n_search[0];
-        int32 dy = (int32)((i / n_x) % n_y) - shared_n_search[1];
-        int32 dz = (int32)(i / (n_x * n_y)) - shared_n_search[2];
+        int32 offset = written;
+        int32 total = 0;
+        for (int32 w = 0; w < n_warps; w++) {
+            if (w < warp) {
+                offset += warp_totals[w];
+            }
+            total += warp_totals[w];
+        }
+        offset += __popc(ballot & ((1U << lane) - 1U));
 
-        cell_out_of_reach[i] = cell_offset_out_of_reach(cell_a, cell_b, cell_c, dx, dy, dz, cutoff2);
+        if (keep) {
+            auto* output = reinterpret_cast<int4*>(stencil_rows);
+            output[offset] = make_int4(row[0], row[1], row[2], row[3]);
+        }
+        written += total;
+
+        // make sure everyone read `warp_totals` before the next iteration
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        grid_info->n_rows = written;
     }
 }
 
@@ -511,7 +701,7 @@ __global__ void assign_cell_indices(
     size_t n_points,
     const double inv_box[3][3],
     const bool periodic[3],
-    const int32* __restrict__ n_cells,
+    const VesinCudaCellGridInfo* __restrict__ grid_info,
     const double* __restrict__ face_distances,
     const double* __restrict__ bounding_min,
     int32* __restrict__ cell_indices,
@@ -521,6 +711,8 @@ __global__ void assign_cell_indices(
     if (i >= n_points) {
         return;
     }
+
+    const int32* n_cells = grid_info->n_cells;
 
     // Vectorized position load
     const auto* pos3 = reinterpret_cast<const double3*>(points);
@@ -581,7 +773,6 @@ __global__ void scatter_particles(
     const int32* __restrict__ particle_shifts,
     const double box[3][3],
     int32* __restrict__ cell_offsets,
-    double* __restrict__ sorted_points,
     double* __restrict__ wrapped_positions,
     int32* __restrict__ sorted_indices,
     int32* __restrict__ sorted_shifts,
@@ -595,12 +786,9 @@ __global__ void scatter_particles(
     int32 cell = cell_indices[i];
     int32 slot = atomicAdd(&cell_offsets[cell], 1);
 
-    // Vectorized points copy
     const auto* pos_in = reinterpret_cast<const double3*>(points);
-    auto* pos_out = reinterpret_cast<double3*>(sorted_points);
     auto* wrapped_out = reinterpret_cast<double3*>(wrapped_positions);
     const double3 pos = pos_in[i];
-    pos_out[slot] = pos;
 
     // Compute wrapped position: wrapped = pos - shift @ box
     int32 shift_x = particle_shifts[i * 3 + 0];
@@ -626,8 +814,8 @@ __global__ void scatter_particles(
 // -------------------------------------------------------------------------- //
 // Two-pass count/fill neighbor search
 //
-// Pass 1 (count_neighbors_cell_list): one thread per sorted position, counts
-//   neighbors and writes d_counts[orig_i].
+// Pass 1 (count_neighbors_cell_list): counts the neighbors of each point and
+//   writes d_counts[orig_i].
 // Pass 2 (fill_neighbors_cell_list): same traversal, writes pairs/shifts/
 //   distances/vectors at pre-computed offsets from d_write_offsets[orig_i].
 //
@@ -648,21 +836,20 @@ struct SharedCellGrid {
     int32 n_cells_x;
     int32 n_cells_y;
     int32 n_cells_z;
-    int32 n_cells_xy;
 
+    int32 n_rows;
+
+    // Only used with `implicit_rows`
+    int32 first_row;
     int32 n_search_x;
     int32 n_search_y;
     int32 n_search_z;
 
-    int32 n_search_cells_x;
-    int32 n_search_cells_y;
-    int32 n_search_cells_z;
+    bool implicit_rows;
 
     bool pbc_x;
     bool pbc_y;
     bool pbc_z;
-
-    bool use_offset_mask;
 };
 
 // Fill `grid` from the device buffers. Every thread of the block must call
@@ -671,8 +858,8 @@ __device__ inline void load_cell_grid(
     SharedCellGrid& grid,
     const double box[3][3],
     const bool periodic[3],
-    const int32* __restrict__ n_cells,
-    const int32* __restrict__ n_search
+    const VesinCudaCellGridInfo* __restrict__ grid_info,
+    bool full_list
 ) {
     if (threadIdx.x != 0) {
         return;
@@ -683,262 +870,219 @@ __device__ inline void load_cell_grid(
     grid.box_b = box_d3[1];
     grid.box_c = box_d3[2];
 
-    grid.n_cells_x = n_cells[0];
-    grid.n_cells_y = n_cells[1];
-    grid.n_cells_z = n_cells[2];
-    grid.n_cells_xy = grid.n_cells_x * grid.n_cells_y;
+    grid.n_cells_x = grid_info->n_cells[0];
+    grid.n_cells_y = grid_info->n_cells[1];
+    grid.n_cells_z = grid_info->n_cells[2];
 
-    grid.n_search_x = n_search[0];
-    grid.n_search_y = n_search[1];
-    grid.n_search_z = n_search[2];
+    grid.n_rows = grid_info->n_rows;
+    grid.implicit_rows = grid_info->implicit_rows != 0;
 
-    grid.n_search_cells_x = 2 * grid.n_search_x + 1;
-    grid.n_search_cells_y = 2 * grid.n_search_y + 1;
-    grid.n_search_cells_z = 2 * grid.n_search_z + 1;
+    grid.n_search_x = grid_info->n_search[0];
+    grid.n_search_y = grid_info->n_search[1];
+    grid.n_search_z = grid_info->n_search[2];
+    grid.first_row = static_cast<int32>(first_candidate_row(grid_info->n_search, full_list));
 
     grid.pbc_x = periodic[0];
     grid.pbc_y = periodic[1];
     grid.pbc_z = periodic[2];
-
-    int64 n_offsets = (int64)grid.n_search_cells_x
-                        * (int64)grid.n_search_cells_y
-                        * (int64)grid.n_search_cells_z;
-    grid.use_offset_mask = n_offsets <= VESIN_MAX_OUT_OF_REACH_MASK;
 }
 
-// Shared neighbor traversal logic. `VESIN_THREADS_PER_PARTICLE` threads
-// cooperate on the sorted position `sorted_i`, each walking the subset of
-// neighbor cells given by its `thread_in_group`
-// (0 <= thread_in_group < VESIN_THREADS_PER_PARTICLE).
+// Get the row `r` of the search stencil, as `(dy, dz, dx_min, dx_max)`
+__device__ inline int4 stencil_row(
+    const SharedCellGrid& grid,
+    const int32* __restrict__ stencil_rows,
+    int32 r,
+    bool full_list
+) {
+    if (!grid.implicit_rows) {
+        return __ldg(reinterpret_cast<const int4*>(stencil_rows) + r);
+    }
+
+    // see `candidate_row`, without the pruning
+    int32 index = grid.first_row + r;
+    int32 n_y = 2 * grid.n_search_y + 1;
+    int32 dy = index % n_y - grid.n_search_y;
+    int32 dz = index / n_y - grid.n_search_z;
+    int32 dx_min = (!full_list && dy == 0 && dz == 0) ? 0 : -grid.n_search_x;
+    return make_int4(dy, dz, dx_min, grid.n_search_x);
+}
+
+// Shared neighbor traversal logic. `row_lanes * point_lanes` threads cooperate
+// on the sorted position `sorted_i`. They are split in `row_lanes` sub-groups,
+// each visiting a strided subset of the stencil rows; and the `point_lanes`
+// threads of a sub-group check consecutive candidates in each row together.
 //
-// `Emit` is a functor called as emit(orig_j, shift_x, shift_y, shift_z, vec,
-// dist2) for each pair that passes the cutoff and half-list filters.
+// `emit(pass, sorted_j, cell_shift_x, cell_shift_y, cell_shift_z, vector,
+// distance2)` is called for all candidates, by all the threads of a sub-group
+// at the same time. `pass` indicates whether the candidate is actually a
+// neighbor, the other arguments are only meaningful if `pass` is true.
 template <typename Emit>
 __device__ inline void traverse_neighbors(
-    size_t sorted_i,
+    int32 row_lanes,
+    int32 point_lanes,
+    int32 sorted_i,
     int32 thread_in_group,
     const double* __restrict__ wrapped_positions,
     const SharedCellGrid& grid,
-    const bool* __restrict__ cell_out_of_reach,
-    const int32* __restrict__ sorted_indices,
-    const int32* __restrict__ sorted_shifts,
+    const int32* __restrict__ stencil_rows,
     const int32* __restrict__ sorted_cell_indices,
     const int32* __restrict__ cell_starts,
-    const int32* __restrict__ cell_counts,
     double cutoff2,
     bool full_list,
     Emit&& emit
 ) {
-    const auto* wrapped_positions_d3 = reinterpret_cast<const double3*>(wrapped_positions);
-    auto wrapped_i = wrapped_positions_d3[sorted_i];
-    auto shift_i_x = sorted_shifts[sorted_i * 3 + 0];
-    auto shift_i_y = sorted_shifts[sorted_i * 3 + 1];
-    auto shift_i_z = sorted_shifts[sorted_i * 3 + 2];
+    const auto* positions = reinterpret_cast<const double3*>(wrapped_positions);
+    const double3 position_i = positions[sorted_i];
+
+    const int32 n_cells_x = grid.n_cells_x;
+    const int32 n_cells_y = grid.n_cells_y;
+    const int32 n_cells_z = grid.n_cells_z;
 
     int32 cell_i = sorted_cell_indices[sorted_i];
-    int32 cell_i_z = cell_i / grid.n_cells_xy;
-    int32 cell_i_y = (cell_i % grid.n_cells_xy) / grid.n_cells_x;
-    int32 cell_i_x = cell_i % grid.n_cells_x;
+    int32 cell_i_x = cell_i % n_cells_x;
+    int32 cell_i_y = (cell_i / n_cells_x) % n_cells_y;
+    int32 cell_i_z = cell_i / (n_cells_x * n_cells_y);
 
-    // The (dx, dy, dz) offsets of the cells to search form a box of
-    // `n_search_cells_x * n_search_cells_y * n_search_cells_z` entries. Each
-    // thread of the group walks a strided subset of that box: it decodes its
-    // starting point from the flattened index once, then advances by
-    // `n_threads`.
-    int32 index_x = thread_in_group % grid.n_search_cells_x;
-    int32 index_rest = thread_in_group / grid.n_search_cells_x;
-    int32 index_y = index_rest % grid.n_search_cells_y;
-    int32 index_z = index_rest / grid.n_search_cells_y;
-    int32 flat_offset = thread_in_group;
+    const int32 row_lane = thread_in_group / point_lanes;
+    const int32 point_lane = thread_in_group % point_lanes;
 
-    // `index_z >= n_search_cells_z` already here means there are fewer cells to
-    // search than threads in the group, and this thread has nothing to do.
-    while (index_z < grid.n_search_cells_z) {
-        int32 dx = index_x - grid.n_search_x;
-        int32 dy = index_y - grid.n_search_y;
-        int32 dz = index_z - grid.n_search_z;
+    for (int32 r = row_lane; r < grid.n_rows; r += row_lanes) {
+        int4 row = stencil_row(grid, stencil_rows, r, full_list);
+        int32 dy = row.x;
+        int32 dz = row.y;
 
-        // Advance to the next cell handled by this thread. This is done up
-        // front so that the `continue`s below can not skip it.
-        index_x += VESIN_THREADS_PER_PARTICLE;
-        int32 this_offset = flat_offset;
-        flat_offset += VESIN_THREADS_PER_PARTICLE;
-        while (index_x >= grid.n_search_cells_x) {
-            index_x -= grid.n_search_cells_x;
-            index_y += 1;
-        }
-        while (index_y >= grid.n_search_cells_y) {
-            index_y -= grid.n_search_cells_y;
-            index_z += 1;
-        }
-
-        // For a half list, visit only a canonical half of the offset box: for
-        // every nonzero offset keep exactly one of `{v, -v}`, the one whose
-        // first nonzero component is positive in (x, y, z) order. Each pair of
-        // cells is then visited once instead of twice, and no pair has to be
-        // discarded after the fact.
-        //
-        // `(0, 0, 0)` is the same-cell case, which is kept and handled by the
-        // `first_k` bound below.
-        //
-        // The test sits before the wrap arithmetic and the `cell_starts` /
-        // `cell_counts` gathers, so a skipped offset costs three comparisons
-        // rather than a whole cell visit.
-        //
-        // Must stay identical to `build_half_offsets()` in cpu/cell_list.cpp:
-        // which half is canonical is arbitrary, but it decides which way round
-        // a pair comes out, and CPU and CUDA output is compared pair by pair.
-        bool same_cell = (dx == 0 && dy == 0 && dz == 0);
-        if (!full_list && !same_cell) {
-            bool canonical = (dx > 0)
-                || (dx == 0 && dy > 0)
-                || (dx == 0 && dy == 0 && dz > 0);
-
-            if (!canonical) {
+        int32 z = cell_i_z + dz;
+        int32 shift_z = 0;
+        if (z < 0 || z >= n_cells_z) {
+            if (!grid.pbc_z) {
                 continue;
             }
+            shift_z = floor_div(z, n_cells_z);
+            z -= shift_z * n_cells_z;
         }
 
-        // Skip cells too far away to hold any neighbor of this one.
-        if (grid.use_offset_mask && cell_out_of_reach[this_offset]) {
-            continue;
+        int32 y = cell_i_y + dy;
+        int32 shift_y = 0;
+        if (y < 0 || y >= n_cells_y) {
+            if (!grid.pbc_y) {
+                continue;
+            }
+            shift_y = floor_div(y, n_cells_y);
+            y -= shift_y * n_cells_y;
         }
 
-        int32 cell_j_x = cell_i_x + dx;
-        int32 cell_j_y = cell_i_y + dy;
-        int32 cell_j_z = cell_i_z + dz;
-        int32 cell_shift_x = 0;
-        int32 cell_shift_y = 0;
-        int32 cell_shift_z = 0;
-
-        if (grid.pbc_x) {
-            while (cell_j_x < 0) {
-                cell_j_x += grid.n_cells_x;
-                cell_shift_x -= 1;
-            }
-
-            while (cell_j_x >= grid.n_cells_x) {
-                cell_j_x -= grid.n_cells_x;
-                cell_shift_x += 1;
-            }
-        } else if (cell_j_x < 0 || cell_j_x >= grid.n_cells_x) {
-            continue;
-        }
-
-        if (grid.pbc_y) {
-            while (cell_j_y < 0) {
-                cell_j_y += grid.n_cells_y;
-                cell_shift_y -= 1;
-            }
-
-            while (cell_j_y >= grid.n_cells_y) {
-                cell_j_y -= grid.n_cells_y;
-                cell_shift_y += 1;
-            }
-        } else if (cell_j_y < 0 || cell_j_y >= grid.n_cells_y) {
-            continue;
-        }
-
-        if (grid.pbc_z) {
-            while (cell_j_z < 0) {
-                cell_j_z += grid.n_cells_z;
-                cell_shift_z -= 1;
-            }
-
-            while (cell_j_z >= grid.n_cells_z) {
-                cell_j_z -= grid.n_cells_z;
-                cell_shift_z += 1;
-            }
-        } else if (cell_j_z < 0 || cell_j_z >= grid.n_cells_z) {
-            continue;
-        }
-
-        // Full cell shift vector: cell_shift @ box
-        double3 cell_shift_vec = make_double3(
-            grid.box_a.x * cell_shift_x + grid.box_b.x * cell_shift_y + grid.box_c.x * cell_shift_z,
-            grid.box_a.y * cell_shift_x + grid.box_b.y * cell_shift_y + grid.box_c.y * cell_shift_z,
-            grid.box_a.z * cell_shift_x + grid.box_b.z * cell_shift_y + grid.box_c.z * cell_shift_z
+        int32 row_start = (z * n_cells_y + y) * n_cells_x;
+        double3 shift_yz = make_double3(
+            grid.box_b.x * shift_y + grid.box_c.x * shift_z,
+            grid.box_b.y * shift_y + grid.box_c.y * shift_z,
+            grid.box_b.z * shift_y + grid.box_c.z * shift_z
         );
 
-        int32 cell_j = cell_j_x + cell_j_y * grid.n_cells_x + cell_j_z * grid.n_cells_xy;
-        int32 start_j = cell_starts[cell_j];
-        int32 count_j = cell_counts[cell_j];
-
-        // Within its own cell a half list takes only the atoms after this one,
-        // which is what makes each within-cell pair appear exactly once. A full
-        // list takes them all, skipping only the atom itself.
-        int32 first_k = start_j;
-        if (!full_list && same_cell) {
-            first_k = max(start_j, static_cast<int32>(sorted_i) + 1);
+        int32 x_min = cell_i_x + row.z;
+        int32 x_max = cell_i_x + row.w;
+        if (!grid.pbc_x) {
+            x_min = max(x_min, 0);
+            x_max = min(x_max, n_cells_x - 1);
         }
 
-        for (int32 k = first_k; k < start_j + count_j; k++) {
-            if (full_list && same_cell && k == static_cast<int32>(sorted_i)) {
+        // split the range of cells along x at the periodic boundaries
+        int32 x = x_min;
+        while (x <= x_max) {
+            int32 shift_x = 0;
+            int32 first = x;
+            if (x < 0 || x >= n_cells_x) {
+                // this can only happen for periodic boxes
+                shift_x = floor_div(x, n_cells_x);
+                first = x - shift_x * n_cells_x;
+            }
+            int32 last = min(first + (x_max - x), n_cells_x - 1);
+            x += last - first + 1;
+
+            int32 begin = cell_starts[row_start + first];
+            int32 end = cell_starts[row_start + last + 1];
+
+            // The range containing the cell of the current point, without any
+            // periodic shift: a full list skips the point itself, and a half
+            // list only takes the points after it.
+            bool contains_self = dy == 0 && dz == 0 && shift_x == 0 && first <= cell_i_x && cell_i_x <= last;
+            int32 skip = -1;
+            if (contains_self) {
+                if (full_list) {
+                    skip = sorted_i;
+                } else {
+                    begin = sorted_i + 1;
+                }
+            }
+
+            if (begin >= end) {
                 continue;
             }
 
-            // Distance from wrapped positions (no per-pair matrix multiply)
-            const double3 wrapped_j = wrapped_positions_d3[k];
-            double3 vec = make_double3(
-                wrapped_j.x - wrapped_i.x + cell_shift_vec.x,
-                wrapped_j.y - wrapped_i.y + cell_shift_vec.y,
-                wrapped_j.z - wrapped_i.z + cell_shift_vec.z
+            double3 shift = make_double3(
+                grid.box_a.x * shift_x + shift_yz.x,
+                grid.box_a.y * shift_x + shift_yz.y,
+                grid.box_a.z * shift_x + shift_yz.z
             );
-            double dist2 = dot3(vec, vec);
 
-            if (dist2 >= cutoff2) {
-                continue;
+            for (int32 base = begin; base < end; base += point_lanes) {
+                int32 sorted_j = base + point_lane;
+                bool pass = false;
+                double3 vector = make_double3(0.0, 0.0, 0.0);
+                double distance2 = 0.0;
+                if (sorted_j < end && sorted_j != skip) {
+                    double3 position_j = positions[sorted_j];
+                    vector = make_double3(
+                        (position_j.x - position_i.x) + shift.x,
+                        (position_j.y - position_i.y) + shift.y,
+                        (position_j.z - position_i.z) + shift.z
+                    );
+                    distance2 = dot(vector, vector);
+                    pass = distance2 < cutoff2;
+                }
+
+                emit(pass, sorted_j, shift_x, shift_y, shift_z, vector, distance2);
             }
-
-            // Compute shift only for pairs that pass the cutoff
-            int32 orig_j = sorted_indices[k];
-            int32 shift_j_x = sorted_shifts[k * 3 + 0];
-            int32 shift_j_y = sorted_shifts[k * 3 + 1];
-            int32 shift_j_z = sorted_shifts[k * 3 + 2];
-
-            int32 total_shift_x = shift_i_x - shift_j_x + cell_shift_x;
-            int32 total_shift_y = shift_i_y - shift_j_y + cell_shift_y;
-            int32 total_shift_z = shift_i_z - shift_j_z + cell_shift_z;
-
-            emit(orig_j, total_shift_x, total_shift_y, total_shift_z, vec, dist2);
         }
     }
 }
 
 // Which atom this thread helps with, and where it sits in its group.
 struct ParticleGroup {
-    size_t sorted_i;     // sorted position of the atom handled by the group
-    int32 thread_in_group; // 0 <= thread_in_group < VESIN_THREADS_PER_PARTICLE
+    int32 sorted_i;        // sorted position of the atom handled by the group
+    int32 thread_in_group; // 0 <= thread_in_group < threads_per_point
     int32 slot;            // index of the group in the per-block shared arrays
 };
 
-__device__ inline ParticleGroup particle_group() {
+// `threads_per_point` must divide 32, see `VESIN_CELL_LIST_BLOCK`.
+__device__ inline ParticleGroup particle_group(int32 threads_per_point) {
+    static_assert(VESIN_CELL_LIST_BLOCK % 32 == 0, "VESIN_CELL_LIST_BLOCK must be a multiple of 32");
+    const int32 points_per_block = VESIN_CELL_LIST_BLOCK / threads_per_point;
+
     int32 lane = static_cast<int32>(threadIdx.x) % 32;
     int32 warp = static_cast<int32>(threadIdx.x) / 32;
 
     ParticleGroup group;
-    group.thread_in_group = lane % VESIN_THREADS_PER_PARTICLE;
-    group.slot = warp * (32 / VESIN_THREADS_PER_PARTICLE) + lane / VESIN_THREADS_PER_PARTICLE;
-    group.sorted_i = static_cast<size_t>(blockIdx.x) * VESIN_PARTICLES_PER_BLOCK +
-                     static_cast<size_t>(group.slot);
+    group.thread_in_group = lane % threads_per_point;
+    group.slot = warp * (32 / threads_per_point) + lane / threads_per_point;
+    group.sorted_i = static_cast<int32>(blockIdx.x) * points_per_block + group.slot;
 
     return group;
 }
 
 // Pass 1: count neighbors per original atom.
 __global__ void count_neighbors_cell_list(
+    int32 row_lanes,
+    int32 point_lanes,
     const double* __restrict__ wrapped_positions,
     size_t n_points,
     const double box[3][3],
-    const bool* __restrict__ cell_out_of_reach,
     const bool periodic[3],
-    const int32* __restrict__ n_cells,
-    const int32* __restrict__ n_search,
+    const VesinCudaCellGridInfo* __restrict__ grid_info,
+    const int32* __restrict__ stencil_rows,
     const int32* __restrict__ sorted_indices,
     const int32* __restrict__ sorted_shifts,
     const int32* __restrict__ sorted_cell_indices,
     const int32* __restrict__ cell_starts,
-    const int32* __restrict__ cell_counts,
     double cutoff,
     bool full_list,
     int32 padded_to,
@@ -946,42 +1090,50 @@ __global__ void count_neighbors_cell_list(
     int32* __restrict__ padding_max_neighbors,
     int32* __restrict__ counts  // [n_points] output
 ) {
-    __shared__ int32 shared_counts[VESIN_PARTICLES_PER_BLOCK];
+    const int32 threads_per_point = row_lanes * point_lanes;
+    const int32 points_per_block = VESIN_CELL_LIST_BLOCK / threads_per_point;
+
+    // sized for the most points per block, with one thread per point
+    __shared__ int32 shared_counts[VESIN_CELL_LIST_BLOCK];
     __shared__ SharedCellGrid grid;
 
-    auto group = particle_group();
+    auto group = particle_group(threads_per_point);
+    bool active = static_cast<size_t>(group.sorted_i) < n_points;
 
-    if (static_cast<int32>(threadIdx.x) < VESIN_PARTICLES_PER_BLOCK) {
+    if (static_cast<int32>(threadIdx.x) < points_per_block) {
         shared_counts[threadIdx.x] = 0;
     }
-    load_cell_grid(grid, box, periodic, n_cells, n_search);
+    load_cell_grid(grid, box, periodic, grid_info, full_list);
     __syncthreads();
 
     // Threads past the end of the system still take part in the reduction and
     // the barriers below, they just contribute a count of zero.
     int32 count = 0;
-    if (group.sorted_i < n_points) {
+    if (active) {
         traverse_neighbors(
+            row_lanes,
+            point_lanes,
             group.sorted_i,
             group.thread_in_group,
             wrapped_positions,
             grid,
-            cell_out_of_reach,
-            sorted_indices,
-            sorted_shifts,
+            stencil_rows,
             sorted_cell_indices,
             cell_starts,
-            cell_counts,
             cutoff * cutoff,
             full_list,
-            [&](int32, int32, int32, int32, double3, double) { count++; }
+            [&](bool pass, int32, int32, int32, int32, double3, double) {
+                count += pass ? 1 : 0;
+            }
         );
     }
 
-    atomicAdd(&shared_counts[group.slot], count);
+    if (count != 0) {
+        atomicAdd(&shared_counts[group.slot], count);
+    }
     __syncthreads();
 
-    if (group.thread_in_group == 0 && group.sorted_i < n_points) {
+    if (group.thread_in_group == 0 && active) {
         int32 point_i = sorted_indices[group.sorted_i];
         int32 point_count = shared_counts[group.slot];
         counts[point_i] = point_count;
@@ -997,18 +1149,18 @@ __global__ void count_neighbors_cell_list(
 
 // Pass 2: fill output arrays at pre-computed offsets.
 __global__ void fill_neighbors_cell_list(
+    int32 row_lanes,
+    int32 point_lanes,
     const double* __restrict__ wrapped_positions,
     size_t n_points,
     const double box[3][3],
-    const bool* __restrict__ cell_out_of_reach,
     const bool periodic[3],
-    const int32* __restrict__ n_cells,
-    const int32* __restrict__ n_search,
+    const VesinCudaCellGridInfo* __restrict__ grid_info,
+    const int32* __restrict__ stencil_rows,
     const int32* __restrict__ sorted_indices,
     const int32* __restrict__ sorted_shifts,
     const int32* __restrict__ sorted_cell_indices,
     const int32* __restrict__ cell_starts,
-    const int32* __restrict__ cell_counts,
     double cutoff,
     bool full_list,
     bool return_shifts,
@@ -1021,19 +1173,29 @@ __global__ void fill_neighbors_cell_list(
     double* distances,
     double (*vectors)[3]
 ) {
+    const int32 threads_per_point = row_lanes * point_lanes;
+
     // Write cursor for each group, so that the threads sharing an atom hand out
     // distinct slots inside that atom's [write_offsets[i], +count_i) range.
-    __shared__ int32 shared_cursors[VESIN_PARTICLES_PER_BLOCK];
+    // This is sized for the most points per block, with one thread per point.
+    __shared__ int32 shared_cursors[VESIN_CELL_LIST_BLOCK];
     __shared__ SharedCellGrid grid;
 
-    auto group = particle_group();
+    auto group = particle_group(threads_per_point);
+    bool active = static_cast<size_t>(group.sorted_i) < n_points;
 
     int32 point_i = -1;
-    if (group.sorted_i < n_points) {
+    int32 shift_i_x = 0;
+    int32 shift_i_y = 0;
+    int32 shift_i_z = 0;
+    if (active) {
         point_i = sorted_indices[group.sorted_i];
+        shift_i_x = sorted_shifts[group.sorted_i * 3 + 0];
+        shift_i_y = sorted_shifts[group.sorted_i * 3 + 1];
+        shift_i_z = sorted_shifts[group.sorted_i * 3 + 2];
     }
 
-    if (group.thread_in_group == 0 && group.sorted_i < n_points) {
+    if (group.thread_in_group == 0 && active) {
         if (padded_to > 0) {
             // With padding, each atom owns exactly `padded_to` slots
             shared_cursors[group.slot] = point_i * padded_to;
@@ -1041,43 +1203,74 @@ __global__ void fill_neighbors_cell_list(
             shared_cursors[group.slot] = write_offsets[point_i];
         }
     }
-    load_cell_grid(grid, box, periodic, n_cells, n_search);
+    load_cell_grid(grid, box, periodic, grid_info, full_list);
     __syncthreads();
+
+    // The threads of a sub-group (see `traverse_neighbors`) are consecutive
+    // lanes of the same warp
+    const int32 lane = static_cast<int32>(threadIdx.x) % 32;
+    const int32 point_lane = group.thread_in_group % point_lanes;
+    const int32 sub_group_first_lane = lane - point_lane;
+    const uint32 sub_group_mask = (point_lanes == 32)
+        ? 0xffffffffU
+        : (((1U << (point_lanes % 32)) - 1U) << sub_group_first_lane);
+    const uint32 lower_lanes_mask = (1U << lane) - 1U;
+
+    auto write_pair = [&](int32 offset, int32 sorted_j, int32 cell_shift_x, int32 cell_shift_y, int32 cell_shift_z, double3 vector, double distance2) {
+        int32 point_j = sorted_indices[sorted_j];
+        pair_indices[offset][0] = point_i;
+        pair_indices[offset][1] = point_j;
+        if (return_shifts) {
+            shifts_out[offset][0] = shift_i_x - sorted_shifts[sorted_j * 3 + 0] + cell_shift_x;
+            shifts_out[offset][1] = shift_i_y - sorted_shifts[sorted_j * 3 + 1] + cell_shift_y;
+            shifts_out[offset][2] = shift_i_z - sorted_shifts[sorted_j * 3 + 2] + cell_shift_z;
+        }
+        if (return_distances) {
+            distances[offset] = sqrt(distance2);
+        }
+        if (return_vectors) {
+            vectors[offset][0] = vector.x;
+            vectors[offset][1] = vector.y;
+            vectors[offset][2] = vector.z;
+        }
+    };
 
     // Threads past the end of the system can not return early, since they
     // still need to reach the barrier below when padding.
-    if (group.sorted_i < n_points) {
+    if (active) {
         traverse_neighbors(
+            row_lanes,
+            point_lanes,
             group.sorted_i,
             group.thread_in_group,
             wrapped_positions,
             grid,
-            cell_out_of_reach,
-            sorted_indices,
-            sorted_shifts,
+            stencil_rows,
             sorted_cell_indices,
             cell_starts,
-            cell_counts,
             cutoff * cutoff,
             full_list,
-            [&](int32 point_j, int32 sx, int32 sy, int32 sz, double3 vec, double dist2) {
-                int32 offset = atomicAdd(&shared_cursors[group.slot], 1);
+            [&](bool pass, int32 sorted_j, int32 cell_shift_x, int32 cell_shift_y, int32 cell_shift_z, double3 vector, double distance2) {
+                // Reserve slots for all the pairs found by this sub-group with
+                // a single atomic operation
+                uint32 ballot = __ballot_sync(sub_group_mask, static_cast<int32>(pass));
+                if (ballot == 0) {
+                    return;
+                }
 
-                pair_indices[offset][0] = point_i;
-                pair_indices[offset][1] = point_j;
-                if (return_shifts) {
-                    shifts_out[offset][0] = sx;
-                    shifts_out[offset][1] = sy;
-                    shifts_out[offset][2] = sz;
+                int32 leader = __ffs(static_cast<int32>(ballot)) - 1;
+                int32 offset = 0;
+                if (lane == leader) {
+                    offset = atomicAdd(&shared_cursors[group.slot], __popc(ballot));
                 }
-                if (return_distances) {
-                    distances[offset] = sqrt(dist2);
+                offset = __shfl_sync(sub_group_mask, offset, leader);
+
+                if (!pass) {
+                    return;
                 }
-                if (return_vectors) {
-                    vectors[offset][0] = vec.x;
-                    vectors[offset][1] = vec.y;
-                    vectors[offset][2] = vec.z;
-                }
+                offset += __popc(ballot & lower_lanes_mask);
+
+                write_pair(offset, sorted_j, cell_shift_x, cell_shift_y, cell_shift_z, vector, distance2);
             }
         );
     }
@@ -1088,10 +1281,10 @@ __global__ void fill_neighbors_cell_list(
         // the last actual neighbor of its atom.
         __syncthreads();
 
-        if (group.sorted_i < n_points) {
+        if (active) {
             int32 end = (point_i + 1) * padded_to;
             int32 start = shared_cursors[group.slot] + group.thread_in_group;
-            for (int32 offset = start; offset < end; offset += VESIN_THREADS_PER_PARTICLE) {
+            for (int32 offset = start; offset < end; offset += threads_per_point) {
                 pair_indices[offset][0] = point_i;
                 pair_indices[offset][1] = static_cast<size_t>(-1);
                 if (return_shifts) {

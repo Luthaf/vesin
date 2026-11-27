@@ -9,30 +9,57 @@
 // their tree reduction. This is also used to size their shared memory.
 #define VESIN_BOUNDING_BOX_BLOCK 256
 
-// How many entries are in the cell reachability mask
-// (`CellListBuffersCUDA::d_cell_out_of_reach`).
-//
-// A box much thinner than the cutoff can still exceed it, in which case no
-// pruning will be done.
-#define VESIN_MAX_OUT_OF_REACH_MASK 32768
+// Most rows the search stencil can hold (`CellListBuffersCUDA::d_stencil_rows`).
+// Only a box much thinner than the cutoff, or a very large non-periodic extent
+// with mixed periodicity, can need more. The stencil rows are then generated on
+// the fly instead, without removing the cells that are out of reach.
+#define VESIN_MAX_STENCIL_ROWS 16384
 
-// Block size of `compute_cell_grid_params`. One thread picks the grid, then the
-// whole block fills the offset mask, so this only has to be large enough to
-// cover `VESIN_MAX_OUT_OF_REACH_MASK` in a few iterations each.
+// Block size of `compute_cell_grid`. One thread per possible grid does the
+// serial parts of picking the grid, and the whole block builds the stencil rows
+// of all the grids together.
 #define VESIN_GRID_PARAMS_BLOCK 256
 
-// Block size for the two neighbor search kernels, and the number of threads
-// they put on each atom (and the resulting number of atoms a block covers).
-// One atom's search is a walk over (2 * n_search + 1)^3 cells, and splitting it
-// across threads both multiplies the number of blocks and shortens the
-// dependent chain of gather loads within one atom.
+// Block size for the two neighbor search kernels. These kernels put multiple
+// threads on each point, organized according to their `row_lanes` and
+// `point_lanes` arguments: the `row_lanes * point_lanes` threads of one point
+// are split in `row_lanes` sub-groups, each visiting one row of the stencil at
+// the time; and the `point_lanes` threads in a sub-group check consecutive
+// candidates of this row together.
 //
-// The block size must be a multiple of 32 and the thread count must divide 32,
-// so that a group never straddles two warps. These are also used to size the
-// shared memory of the kernels.
+// The block size must be a multiple of 32 and the number of threads per point
+// must divide 32, so that a group never straddles two warps.
 #define VESIN_CELL_LIST_BLOCK 256
-#define VESIN_THREADS_PER_PARTICLE 8
-#define VESIN_PARTICLES_PER_BLOCK (VESIN_CELL_LIST_BLOCK / VESIN_THREADS_PER_PARTICLE)
+
+/// Everything `compute_cell_grid` depends on, used to skip it when nothing
+/// changed since the last call. Stored in device memory.
+struct VesinCudaCellGridKey {
+    double box[9];
+    /// extent of the bounding box along the non-periodic directions, zero for
+    /// periodic ones
+    double extent[3];
+    double cutoff;
+    uint64 n_points;
+    uint64 max_cells;
+    int32 periodic[3];
+    int32 full_list;
+    /// is this key set at all?
+    int32 valid;
+};
+
+/// The grid and search stencil picked by `compute_cell_grid`
+struct VesinCudaCellGridInfo {
+    /// number of cells in each direction
+    int32 n_cells[3];
+    /// number of cells to search in each direction, i.e. the stencil covers
+    /// offsets in `[-n_search, n_search]`
+    int32 n_search[3];
+    /// number of rows in the stencil
+    int32 n_rows;
+    /// Are the rows stored in `d_stencil_rows` (0), or should they be generated
+    /// on the fly (1)? See `VESIN_MAX_STENCIL_ROWS`.
+    int32 implicit_rows;
+};
 
 // First step of `compute_bounding_box`: per-block partial bounding boxes.
 __global__ void compute_bounding_box(
@@ -53,20 +80,20 @@ __global__ void reduce_bounding_box(
     double* bounding_min
 );
 
-// Compute inv_box, n_cells, n_search from box matrix and cutoff (single thread)
-__global__ void compute_cell_grid_params(
+// Pick the cell grid and build the search stencil, as a list of rows `(dy, dz,
+// dx_min, dx_max)` (four `int32` per row). This must run with a single block of
+// `VESIN_GRID_PARAMS_BLOCK` threads.
+__global__ void compute_cell_grid(
     const double box[3][3],
     const bool periodic[3],
     double cutoff,
     size_t n_points,
     size_t max_cells,
-    double cell_visit_cost,
-    double inv_box[3][3],
-    int32* n_cells,
-    int32* n_search,
-    int32* n_cells_total,
+    bool full_list,
+    VesinCudaCellGridKey* key,
     double* face_distances,
-    bool* cell_out_of_reach
+    VesinCudaCellGridInfo* grid_info,
+    int32* stencil_rows
 );
 
 // Map particles to cells via fractional coords, record periodic wrap shifts
@@ -75,7 +102,7 @@ __global__ void assign_cell_indices(
     size_t n_points,
     const double inv_box[3][3],
     const bool periodic[3],
-    const int32* n_cells,
+    const VesinCudaCellGridInfo* grid_info,
     const double* face_distances,
     const double* bounding_min,
     int32* cell_indices,
@@ -98,7 +125,6 @@ __global__ void scatter_particles(
     const int32* particle_shifts,
     const double box[3][3],
     int32* cell_offsets,
-    double* sorted_points,
     double* wrapped_positions,
     int32* sorted_indices,
     int32* sorted_shifts,
@@ -108,18 +134,18 @@ __global__ void scatter_particles(
 // Two pass cell list, this is the first pass. This kernel search all neighbors,
 // and count the number of neighbor per atom.
 __global__ void count_neighbors_cell_list(
+    int32 row_lanes,
+    int32 point_lanes,
     const double* wrapped_positions,
     size_t n_points,
     const double box[3][3],
-    const bool* cell_out_of_reach,
     const bool periodic[3],
-    const int32* n_cells,
-    const int32* n_search,
+    const VesinCudaCellGridInfo* grid_info,
+    const int32* stencil_rows,
     const int32* sorted_indices,
     const int32* sorted_shifts,
     const int32* sorted_cell_indices,
     const int32* cell_starts,
-    const int32* cell_counts,
     double cutoff,
     bool full_list,
     int32 padded_to,
@@ -131,18 +157,18 @@ __global__ void count_neighbors_cell_list(
 // Two pass cell list, this is the second pass. This kernel actually fills the
 // output arrays, using pre-computed offsets to write to.
 __global__ void fill_neighbors_cell_list(
+    int32 row_lanes,
+    int32 point_lanes,
     const double* wrapped_positions,
     size_t n_points,
     const double box[3][3],
-    const bool* cell_out_of_reach,
     const bool periodic[3],
-    const int32* n_cells,
-    const int32* n_search,
+    const VesinCudaCellGridInfo* grid_info,
+    const int32* stencil_rows,
     const int32* sorted_indices,
     const int32* sorted_shifts,
     const int32* sorted_cell_indices,
     const int32* cell_starts,
-    const int32* cell_counts,
     double cutoff,
     bool full_list,
     bool return_shifts,

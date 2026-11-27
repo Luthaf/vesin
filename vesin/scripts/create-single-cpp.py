@@ -37,7 +37,8 @@ def include_path(line):
     _, path = line.split("#include")
     path = path.strip()
     if path.startswith('"'):
-        return path[1:-1]
+        # there might be a comment after the closing quote
+        return path[1 : path.index('"', 1)]
     elif path == "<gpulite/gpulite.hpp>":
         return "gpulite/gpulite.hpp"
     else:

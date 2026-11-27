@@ -36,23 +36,62 @@ static const char* CUDA_CELL_LIST_CODE = reinterpret_cast<const char*>(CUDA_CELL
 static constexpr size_t DEFAULT_MAX_CELLS = 1 << 21;
 
 // Upper bound on the number of cells per particle. This budget only matters for
-// dilute systems, where the cell size picked by `compute_cell_grid_params`
-// would create far more cells than particles and most of them would be empty.
-// Empty cells are pure overhead: they cost a cell visit in the neighbor search
-// without contributing any candidate pair.
+// dilute systems, where the cell size picked by `compute_cell_grid` would
+// create far more cells than particles and most of them would be empty.
 static constexpr size_t MAX_CELLS_PER_PARTICLE = 2;
 
-// Cost of visiting one neighbor cell, relative to the cost of evaluating one
-// candidate pair. `compute_cell_grid_params` uses this to pick the cell size:
-// the smaller it is, the finer the grid we can afford.
-//
-// Fitted from timings of the diamond benchmark: a least-squares fit of
-//
-//     time = A * total_candidates + B * total_cell_visits + C
-//
-// gives B/A = 1.23. A cell visit is therefore slightly *more* expensive than a
-// candidate evaluation.
-static constexpr double CELL_VISIT_COST = 1.23;
+/// How the threads working on one point are organized in the neighbor search
+/// kernels, see `VESIN_CELL_LIST_BLOCK` in kernels/cell_list.cuh. Both values
+/// must be powers of two, with `row_lanes * point_lanes <= 32`.
+struct SearchLayout {
+    int32_t row_lanes;
+    int32_t point_lanes;
+
+    size_t points_per_block() const {
+        return VESIN_CELL_LIST_BLOCK / static_cast<size_t>(row_lanes * point_lanes);
+    }
+};
+
+/// Layout for `count_neighbors_cell_list`. Using more threads for each point
+/// gives more work to the GPU for small systems, but each thread then does
+/// more redundant work (computing the stencil rows), which is slower when there
+/// are enough points to fill the GPU anyway.
+static SearchLayout count_layout(size_t n_points, int32_t n_multiprocessors) {
+    auto points_per_sm = static_cast<double>(n_points) / static_cast<double>(n_multiprocessors);
+
+    auto layout = SearchLayout{2, 2};
+    if (points_per_sm < 32) {
+        layout = SearchLayout{8, 4};
+    } else if (points_per_sm < 64) {
+        layout = SearchLayout{4, 4};
+    } else if (points_per_sm < 256) {
+        layout = SearchLayout{4, 2};
+    }
+
+    return layout;
+}
+
+/// Layout for `fill_neighbors_cell_list`. This kernel spends most of its time
+/// writing the pairs, and putting more threads on the candidates of each row
+/// gives larger contiguous writes. Rows are longer when each point has more
+/// neighbors.
+static SearchLayout fill_layout(size_t n_points, size_t n_pairs, int32_t n_multiprocessors) {
+    auto points_per_sm = static_cast<double>(n_points) / static_cast<double>(n_multiprocessors);
+    auto pairs_per_point = static_cast<double>(n_pairs) / static_cast<double>(n_points);
+
+    auto layout = SearchLayout{1, 8};
+    if (points_per_sm < 64) {
+        if (pairs_per_point < 400) {
+            layout = SearchLayout{4, 8};
+        } else {
+            layout = SearchLayout{2, 16};
+        }
+    } else if (pairs_per_point > 400) {
+        layout = SearchLayout{1, 16};
+    }
+
+    return layout;
+}
 
 CellListBuffersCUDA::~CellListBuffersCUDA() {
     try {
@@ -64,7 +103,6 @@ CellListBuffersCUDA::~CellListBuffersCUDA() {
         GPULITE_CUDART_CALL(cudaFree(this->d_cell_block_totals));
         GPULITE_CUDART_CALL(cudaFree(this->d_cell_block_offsets));
         GPULITE_CUDART_CALL(cudaFree(this->d_cell_block_totals2));
-        GPULITE_CUDART_CALL(cudaFree(this->d_sorted_points));
         GPULITE_CUDART_CALL(cudaFree(this->d_wrapped_positions));
         GPULITE_CUDART_CALL(cudaFree(this->d_sorted_indices));
         GPULITE_CUDART_CALL(cudaFree(this->d_sorted_shifts));
@@ -74,12 +112,11 @@ CellListBuffersCUDA::~CellListBuffersCUDA() {
         GPULITE_CUDART_CALL(cudaFree(this->d_block_totals));
         GPULITE_CUDART_CALL(cudaFree(this->d_block_offsets));
         GPULITE_CUDART_CALL(cudaFree(this->d_block_totals2));
-        GPULITE_CUDART_CALL(cudaFree(this->d_n_cells));
-        GPULITE_CUDART_CALL(cudaFree(this->d_n_search));
-        GPULITE_CUDART_CALL(cudaFree(this->d_n_cells_total));
+        GPULITE_CUDART_CALL(cudaFree(this->d_grid_key));
+        GPULITE_CUDART_CALL(cudaFree(this->d_grid_info));
+        GPULITE_CUDART_CALL(cudaFree(this->d_stencil_rows));
         GPULITE_CUDART_CALL(cudaFree(this->d_face_distances));
         GPULITE_CUDART_CALL(cudaFree(this->d_bounding_min));
-        GPULITE_CUDART_CALL(cudaFree(this->d_cell_out_of_reach));
         GPULITE_CUDART_CALL(cudaFree(this->d_bbox_partials));
     } catch (const std::runtime_error& e) {
         std::cerr << "Error freeing CUDA buffers: " << e.what() << std::endl;
@@ -125,9 +162,6 @@ CellListBuffersCUDA& CellListBuffersCUDA::operator=(CellListBuffersCUDA&& other)
         this->d_cell_block_totals2 = other.d_cell_block_totals2;
         other.d_cell_block_totals2 = nullptr;
 
-        this->d_sorted_points = other.d_sorted_points;
-        other.d_sorted_points = nullptr;
-
         this->d_wrapped_positions = other.d_wrapped_positions;
         other.d_wrapped_positions = nullptr;
 
@@ -155,23 +189,20 @@ CellListBuffersCUDA& CellListBuffersCUDA::operator=(CellListBuffersCUDA&& other)
         this->d_block_totals2 = other.d_block_totals2;
         other.d_block_totals2 = nullptr;
 
-        this->d_n_cells = other.d_n_cells;
-        other.d_n_cells = nullptr;
+        this->d_grid_key = other.d_grid_key;
+        other.d_grid_key = nullptr;
 
-        this->d_n_search = other.d_n_search;
-        other.d_n_search = nullptr;
+        this->d_grid_info = other.d_grid_info;
+        other.d_grid_info = nullptr;
 
-        this->d_n_cells_total = other.d_n_cells_total;
-        other.d_n_cells_total = nullptr;
+        this->d_stencil_rows = other.d_stencil_rows;
+        other.d_stencil_rows = nullptr;
 
         this->d_face_distances = other.d_face_distances;
         other.d_face_distances = nullptr;
 
         this->d_bounding_min = other.d_bounding_min;
         other.d_bounding_min = nullptr;
-
-        this->d_cell_out_of_reach = other.d_cell_out_of_reach;
-        other.d_cell_out_of_reach = nullptr;
 
         this->d_bbox_partials = other.d_bbox_partials;
         other.d_bbox_partials = nullptr;
@@ -184,7 +215,6 @@ void CellListBuffersCUDA::allocate(size_t n_points, size_t n_cells, cudaStream_t
         // Free old point-related buffers
         GPULITE_CUDART_CALL(cudaFreeAsync(this->d_cell_indices, stream));
         GPULITE_CUDART_CALL(cudaFreeAsync(this->d_particle_shifts, stream));
-        GPULITE_CUDART_CALL(cudaFreeAsync(this->d_sorted_points, stream));
         GPULITE_CUDART_CALL(cudaFreeAsync(this->d_wrapped_positions, stream));
         GPULITE_CUDART_CALL(cudaFreeAsync(this->d_sorted_indices, stream));
         GPULITE_CUDART_CALL(cudaFreeAsync(this->d_sorted_shifts, stream));
@@ -198,7 +228,6 @@ void CellListBuffersCUDA::allocate(size_t n_points, size_t n_cells, cudaStream_t
         // And allocate with the new capacity
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_cell_indices, sizeof(int32_t) * n_points, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_particle_shifts, sizeof(int32_t) * n_points * 3, stream));
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_sorted_points, sizeof(double) * n_points * 3, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_wrapped_positions, sizeof(double) * n_points * 3, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_sorted_indices, sizeof(int32_t) * n_points, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_sorted_shifts, sizeof(int32_t) * n_points * 3, stream));
@@ -240,13 +269,15 @@ void CellListBuffersCUDA::allocate(size_t n_points, size_t n_cells, cudaStream_t
     }
 
     // Allocate cell grid parameter buffers (fixed size, only once)
-    if (this->d_n_cells == nullptr) {
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_n_cells, sizeof(int32_t) * 3, stream));
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_n_search, sizeof(int32_t) * 3, stream));
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_n_cells_total, sizeof(int32_t), stream));
+    if (this->d_grid_key == nullptr) {
+        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_grid_key, sizeof(VesinCudaCellGridKey), stream));
+        // mark the key as invalid
+        GPULITE_CUDART_CALL(cudaMemsetAsync(this->d_grid_key, 0, sizeof(VesinCudaCellGridKey), stream));
+
+        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_grid_info, sizeof(VesinCudaCellGridInfo), stream));
+        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_stencil_rows, sizeof(int32_t) * 4 * VESIN_MAX_STENCIL_ROWS, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_face_distances, sizeof(double) * 3, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_bounding_min, sizeof(double) * 3, stream));
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_cell_out_of_reach, sizeof(bool) * VESIN_MAX_OUT_OF_REACH_MASK, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_bbox_partials, sizeof(double) * 6 * MAX_BOUNDING_BOX_BLOCKS, stream));
     }
 }
@@ -312,7 +343,8 @@ void vesin::cuda::cell_list_neighbors(
     size_t max_cells = std::max(n_points * MAX_CELLS_PER_PARTICLE, static_cast<size_t>(1));
     max_cells = std::min(DEFAULT_MAX_CELLS, max_cells);
 
-    extras->cell_list.allocate(n_points, max_cells, extras->stream);
+    // one more cell entry for the end of the last cell in `d_cell_starts`
+    extras->cell_list.allocate(n_points, max_cells + 1, extras->stream);
     auto& cl = extras->cell_list;
 
     auto config = gpulite::LaunchConfig();
@@ -357,7 +389,7 @@ void vesin::cuda::cell_list_neighbors(
         }
     }
 
-    auto* grid_kernel = VESIN_CELL_LIST_KERNEL(factory, compute_cell_grid_params);
+    auto* grid_kernel = VESIN_CELL_LIST_KERNEL(factory, compute_cell_grid);
 
     config.gridDim = dim3(1);
     config.blockDim = dim3(VESIN_GRID_PARAMS_BLOCK);
@@ -368,17 +400,18 @@ void vesin::cuda::cell_list_neighbors(
         options.cutoff,
         n_points,
         max_cells,
-        CELL_VISIT_COST,
-        extras->d_inv_box,
-        cl.d_n_cells,
-        cl.d_n_search,
-        cl.d_n_cells_total,
+        options.full,
+        cl.d_grid_key,
         cl.d_face_distances,
-        cl.d_cell_out_of_reach
+        cl.d_grid_info,
+        cl.d_stencil_rows
     );
 
-    GPULITE_CUDART_CALL(cudaMemsetAsync(cl.d_cell_counts, 0, sizeof(int32_t) * max_cells, extras->stream));
-    GPULITE_CUDART_CALL(cudaMemsetAsync(cl.d_cell_starts, 0, sizeof(int32_t) * max_cells, extras->stream));
+    // `d_cell_starts` has one more entry than the cells, so the scan below
+    // runs over `max_cells + 1` entries. The counts past the last actual cell
+    // stay zero.
+    auto n_cell_entries = max_cells + 1;
+    GPULITE_CUDART_CALL(cudaMemsetAsync(cl.d_cell_counts, 0, sizeof(int32_t) * n_cell_entries, extras->stream));
 
     size_t THREADS_PER_BLOCK = 256;
     size_t num_blocks_points = (n_points + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
@@ -392,7 +425,7 @@ void vesin::cuda::cell_list_neighbors(
         n_points,
         extras->d_inv_box,
         d_periodic,
-        cl.d_n_cells,
+        cl.d_grid_info,
         cl.d_face_distances,
         cl.d_bounding_min,
         cl.d_cell_indices,
@@ -416,7 +449,7 @@ void vesin::cuda::cell_list_neighbors(
         cl.d_cell_block_totals,
         cl.d_cell_block_offsets,
         cl.d_cell_block_totals2,
-        max_cells
+        n_cell_entries
     );
 
     GPULITE_CUDART_CALL(cudaMemcpyAsync(
@@ -436,17 +469,22 @@ void vesin::cuda::cell_list_neighbors(
         cl.d_particle_shifts,
         d_box,
         cl.d_cell_offsets,
-        cl.d_sorted_points,
         cl.d_wrapped_positions,
         cl.d_sorted_indices,
         cl.d_sorted_shifts,
         cl.d_sorted_cell_indices
     );
 
-    auto* count_neighbors_kernel = VESIN_CELL_LIST_KERNEL(factory, count_neighbors_cell_list);
-    size_t num_blocks_search = (n_points + VESIN_PARTICLES_PER_BLOCK - 1) / VESIN_PARTICLES_PER_BLOCK;
+    int32_t n_multiprocessors = 0;
+    GPULITE_CUDART_CALL(cudaDeviceGetAttribute(
+        &n_multiprocessors, cudaDevAttrMultiProcessorCount, neighbors.device.device_id
+    ));
+    n_multiprocessors = std::max(n_multiprocessors, 1);
 
-    config.gridDim = dim3(num_blocks_search);
+    auto layout = count_layout(n_points, n_multiprocessors);
+    auto* count_neighbors_kernel = VESIN_CELL_LIST_KERNEL(factory, count_neighbors_cell_list);
+
+    config.gridDim = dim3((n_points + layout.points_per_block() - 1) / layout.points_per_block());
     config.blockDim = dim3(VESIN_CELL_LIST_BLOCK);
 
     if (options.padded_to > 0) {
@@ -455,18 +493,18 @@ void vesin::cuda::cell_list_neighbors(
 
     count_neighbors_kernel->launch(
         config,
+        layout.row_lanes,
+        layout.point_lanes,
         cl.d_wrapped_positions,
         n_points,
         d_box,
-        cl.d_cell_out_of_reach,
         d_periodic,
-        cl.d_n_cells,
-        cl.d_n_search,
+        cl.d_grid_info,
+        cl.d_stencil_rows,
         cl.d_sorted_indices,
         cl.d_sorted_shifts,
         cl.d_sorted_cell_indices,
         cl.d_cell_starts,
-        cl.d_cell_counts,
         options.cutoff,
         options.full,
         static_cast<int32_t>(options.padded_to),
@@ -493,24 +531,25 @@ void vesin::cuda::cell_list_neighbors(
     auto extra_pairs = std::min(n_pairs / 4, static_cast<size_t>(4096));
     vesin::cuda::allocate_output_buffers(neighbors, n_pairs, options, extra_pairs);
 
-    config.gridDim = dim3(num_blocks_search);
-    config.blockDim = dim3(VESIN_CELL_LIST_BLOCK);
-
+    layout = fill_layout(n_points, n_pairs, n_multiprocessors);
     auto* fill_neighbors_kernel = VESIN_CELL_LIST_KERNEL(factory, fill_neighbors_cell_list);
+
+    config.gridDim = dim3((n_points + layout.points_per_block() - 1) / layout.points_per_block());
+    config.blockDim = dim3(VESIN_CELL_LIST_BLOCK);
     fill_neighbors_kernel->launch(
         config,
+        layout.row_lanes,
+        layout.point_lanes,
         cl.d_wrapped_positions,
         n_points,
         d_box,
-        cl.d_cell_out_of_reach,
         d_periodic,
-        cl.d_n_cells,
-        cl.d_n_search,
+        cl.d_grid_info,
+        cl.d_stencil_rows,
         cl.d_sorted_indices,
         cl.d_sorted_shifts,
         cl.d_sorted_cell_indices,
         cl.d_cell_starts,
-        cl.d_cell_counts,
         options.cutoff,
         options.full,
         options.return_shifts,

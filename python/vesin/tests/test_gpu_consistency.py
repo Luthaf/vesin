@@ -220,3 +220,42 @@ def test_gpu_verlet_brute_force_matches_cell_list(system, full_list):
         assert np.array_equal(cl_S, bf_S), message
         assert np.allclose(cl_D, bf_D), message
         assert np.allclose(cl_d, bf_d), message
+
+
+@pytest.mark.parametrize("full_list", [False, True])
+def test_gpu_cell_list_thin_wire(full_list):
+    # Periodic in all three directions, but much thinner than the cutoff in two
+    # of them. The CUDA cell list then has too many stencil rows to store them,
+    # and generates them on the fly instead.
+    lengths = np.array([7.3, 0.029, 0.031])
+    rng = np.random.default_rng(0x5EED)
+    points = rng.random((3, 3)) * lengths
+    box = np.diag(lengths)
+    periodic = [True, True, True]
+    cutoff = 3.1
+
+    outputs = []
+    for xp in [np, cp]:
+        calculator = NeighborList(
+            cutoff=cutoff, full_list=full_list, sorted=False, algorithm="cell_list"
+        )
+        i, j, S, D, d = calculator.compute(
+            points=xp.asarray(points, dtype=xp.float64),
+            box=xp.asarray(box, dtype=xp.float64),
+            periodic=xp.asarray(periodic),
+            quantities="ijSDd",
+        )
+        if xp is cp:
+            i, j, S, D, d = (cp.asnumpy(x) for x in (i, j, S, D, d))
+        if not full_list:
+            i, j, S, D, d = canonicalize_half_pairs(i, j, S, D, d)
+        outputs.append(sort_neighbors(i, j, S, D, d))
+
+    (cpu_i, cpu_j, cpu_S, cpu_D, cpu_d), (gpu_i, gpu_j, gpu_S, gpu_D, gpu_d) = outputs
+    assert len(cpu_i) > 10000
+
+    assert np.array_equal(cpu_i, gpu_i)
+    assert np.array_equal(cpu_j, gpu_j)
+    assert np.array_equal(cpu_S, gpu_S)
+    assert np.allclose(cpu_D, gpu_D)
+    assert np.allclose(cpu_d, gpu_d)

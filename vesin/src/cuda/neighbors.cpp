@@ -264,52 +264,6 @@ void vesin::cuda::allocate_output_buffers(
     extras->pairs_capacity = capacity;
 }
 
-// Should this calculation use the cell list rather than the brute force
-// algorithm? This throws if the user explicitly asked for the brute force
-// algorithm, but it can not handle this system.
-static bool use_cell_list(
-    const BoxChecks& box_checks,
-    size_t n_points,
-    VesinOptions options,
-    int32_t device_id
-) {
-    switch (options.algorithm) {
-    case VesinBruteForce: {
-        if (n_points > VESIN_MAX_BRUTE_FORCE_POINTS) {
-            throw std::runtime_error(
-                "too many points (" + std::to_string(n_points) + ") for the "
-                "brute force algorithm (the limit is " + std::to_string(VESIN_MAX_BRUTE_FORCE_POINTS) + "); "
-                "use the cell list instead"
-            );
-        }
-
-        if (box_checks.n_images > VESIN_MAX_BRUTE_FORCE_IMAGES) {
-            throw std::runtime_error(
-                "the cutoff (" + std::to_string(options.cutoff) + ") is so large "
-                "compared to the box that the brute force algorithm would have "
-                "to check " + std::to_string(box_checks.n_images) + " periodic images of "
-                "every pair of points (the limit is " +
-                std::to_string(VESIN_MAX_BRUTE_FORCE_IMAGES) + "); use the cell list "
-                "instead"
-            );
-        }
-
-        return false;
-    }
-    case VesinCellList:
-        return true;
-    case VesinAutoAlgorithm:
-    default:
-        return vesin::cuda::auto_use_cell_list(
-            static_cast<double>(n_points),
-            static_cast<double>(box_checks.n_images),
-            options.cutoff,
-            box_checks.points_volume,
-            device_id
-        );
-    }
-}
-
 void vesin::cuda::neighbors(
     const double (*d_points)[3],
     size_t n_points,
@@ -435,38 +389,43 @@ void vesin::cuda::neighbors(
     allocate_scratch_buffers(extras);
 
     if (options.skin > 0.0) {
-        extras->verlet_cache.run(
+        auto verlet_ran = extras->verlet_cache.run(
             d_points, n_points, d_box, d_periodic, options, neighbors
         );
+        if (verlet_ran) {
+            return;
+        }
+        // Otherwise, the candidates can not be stored in the Verlet list, and
+        // we compute the neighbors directly below.
     } else {
         // no skin, free any remaining verlet buffers from a previous call
         extras->verlet_cache.free_buffers(extras->stream);
+    }
 
-        // The volume taken by the points is only needed to choose the
-        // algorithm automatically, and only if the brute force can run at all.
-        auto compute_volume = options.algorithm == VesinAutoAlgorithm && n_points <= VESIN_MAX_BRUTE_FORCE_POINTS;
-        auto box_checks = vesin::cuda::check_box(
-            neighbors, d_points, n_points, d_box, d_periodic, options.cutoff, compute_volume
+    // The volume taken by the points is only needed to choose the algorithm
+    // automatically, and only if the brute force can run at all.
+    auto compute_volume = options.algorithm == VesinAutoAlgorithm && n_points <= VESIN_MAX_BRUTE_FORCE_POINTS;
+    auto box_checks = vesin::cuda::check_box(
+        neighbors, d_points, n_points, d_box, d_periodic, options.cutoff, compute_volume
+    );
+    if (vesin::cuda::use_cell_list(box_checks, n_points, options, device_id)) {
+        vesin::cuda::cell_list_neighbors(
+            d_points,
+            n_points,
+            d_box,
+            d_periodic,
+            options,
+            box_checks.all_periodic,
+            neighbors
         );
-        if (use_cell_list(box_checks, n_points, options, device_id)) {
-            vesin::cuda::cell_list_neighbors(
-                d_points,
-                n_points,
-                d_box,
-                d_periodic,
-                options,
-                box_checks.all_periodic,
-                neighbors
-            );
-        } else {
-            vesin::cuda::brute_force_neighbors(
-                d_points,
-                n_points,
-                d_box,
-                d_periodic,
-                options,
-                neighbors
-            );
-        }
+    } else {
+        vesin::cuda::brute_force_neighbors(
+            d_points,
+            n_points,
+            d_box,
+            d_periodic,
+            options,
+            neighbors
+        );
     }
 }

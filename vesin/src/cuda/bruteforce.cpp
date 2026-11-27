@@ -12,7 +12,9 @@
 #include "./extra_data.hpp"
 #include "./neighbors.hpp"
 #include "./padding.hpp"
+#include "./scan.hpp"
 #include "./sort_pairs.hpp"
+#include "./verlet.hpp"
 
 using namespace vesin::cuda;
 
@@ -272,4 +274,89 @@ void vesin::cuda::brute_force_neighbors(
             );
         }
     }
+}
+
+bool vesin::cuda::brute_force_candidates(
+    const double (*d_points)[3],
+    size_t n_points,
+    const double d_box[3][3],
+    const bool d_periodic[3],
+    VesinOptions options,
+    VesinNeighborList& neighbors,
+    VerletCandidatesCUDA& candidates
+) {
+    assert(n_points <= VESIN_MAX_BRUTE_FORCE_POINTS);
+    assert(options.padded_to == 0);
+
+    auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
+    auto& factory = gpulite::KernelFactory::instance(neighbors.device.device_id);
+
+    auto& counts = extras->pair_counts;
+    counts.allocate(n_points, extras->stream);
+
+    GPULITE_CUDART_CALL(cudaMemsetAsync(counts.d_counts, 0, sizeof(int32_t) * n_points, extras->stream));
+    GPULITE_CUDART_CALL(cudaMemsetAsync(extras->d_overflow_flag, 0, sizeof(int32_t), extras->stream));
+
+    size_t THREADS_PER_BLOCK = 128;
+    auto config = gpulite::LaunchConfig();
+    config.stream = extras->stream;
+    config.gridDim = dim3((n_points + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, n_points);
+    config.blockDim = dim3(THREADS_PER_BLOCK);
+
+    auto* count_kernel = VESIN_BRUTEFORCE_KERNEL(factory, brute_force_count_candidates);
+    count_kernel->launch(
+        config,
+        d_points,
+        d_box,
+        extras->d_inv_box,
+        d_periodic,
+        extras->d_n_search,
+        options.cutoff * options.cutoff,
+        options.full,
+        counts.d_counts,
+        extras->d_overflow_flag
+    );
+
+    // the overflow flag is read with the total number of candidates below
+    GPULITE_CUDART_CALL(cudaMemcpyAsync(
+        &extras->pinned->overflow,
+        extras->d_overflow_flag,
+        sizeof(int32_t),
+        cudaMemcpyDeviceToHost,
+        extras->stream
+    ));
+
+    candidates.allocate_points(n_points, extras->stream);
+    auto n_candidates = vesin::cuda::pairs_offsets(
+        factory, extras->stream, counts, extras->pinned, n_points, candidates.d_offsets
+    );
+
+    if (extras->pinned->overflow != 0) {
+        candidates.length = 0;
+        return false;
+    }
+
+    candidates.allocate(n_candidates, extras->stream);
+    candidates.length = n_candidates;
+
+    // re-use the counts as the write cursor of each point
+    GPULITE_CUDART_CALL(cudaMemsetAsync(counts.d_counts, 0, sizeof(int32_t) * n_points, extras->stream));
+
+    auto* fill_kernel = VESIN_BRUTEFORCE_KERNEL(factory, fill_candidates_brute_force);
+    fill_kernel->launch(
+        config,
+        d_points,
+        d_box,
+        extras->d_inv_box,
+        d_periodic,
+        extras->d_n_search,
+        options.cutoff * options.cutoff,
+        options.full,
+        candidates.d_offsets,
+        counts.d_counts,
+        candidates.d_second,
+        candidates.d_shifts
+    );
+
+    return true;
 }

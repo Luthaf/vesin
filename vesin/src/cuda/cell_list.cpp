@@ -1,3 +1,4 @@
+#include <cassert>
 #include <cstdint>
 #include <iostream>
 
@@ -11,6 +12,9 @@
 #include "./neighbors.hpp"
 #include "./padding.hpp"
 #include "./scan.hpp"
+#include "./verlet.hpp"
+
+#include "kernels/verlet.cuh"
 
 using namespace vesin::cuda;
 
@@ -106,6 +110,7 @@ static void free_cell_list_buffers(CellListBuffersCUDA& cl) {
         GPULITE_CUDART_CALL(cudaFree(cl.d_face_distances));
         GPULITE_CUDART_CALL(cudaFree(cl.d_bounding_min));
         GPULITE_CUDART_CALL(cudaFree(cl.d_bbox_partials));
+        GPULITE_CUDART_CALL(cudaFree(cl.d_shift_bounds));
     } catch (const std::runtime_error& e) {
         std::cerr << "Error freeing CUDA buffers: " << e.what() << std::endl;
     }
@@ -172,6 +177,9 @@ CellListBuffersCUDA& CellListBuffersCUDA::operator=(CellListBuffersCUDA&& other)
 
         this->d_bbox_partials = other.d_bbox_partials;
         other.d_bbox_partials = nullptr;
+
+        this->d_shift_bounds = other.d_shift_bounds;
+        other.d_shift_bounds = nullptr;
     }
     return *this;
 }
@@ -215,22 +223,22 @@ void CellListBuffersCUDA::allocate(size_t n_points, size_t n_cells, cudaStream_t
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_face_distances, sizeof(double) * 3, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_bounding_min, sizeof(double) * 3, stream));
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_bbox_partials, sizeof(double) * 6 * MAX_BOUNDING_BOX_BLOCKS, stream));
+        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_shift_bounds, sizeof(int32_t) * 9, stream));
     }
 }
 
-void vesin::cuda::cell_list_neighbors(
+/// Build the cell list for the given points: pick the cell grid and the search
+/// stencil, and sort the points by cell.
+static void build_cell_list(
+    gpulite::KernelFactory& factory,
+    CudaNeighborListExtras* extras,
     const double (*d_points)[3],
     size_t n_points,
     const double d_box[3][3],
     const bool d_periodic[3],
     VesinOptions options,
-    bool all_periodic,
-    VesinNeighborList& neighbors
+    bool all_periodic
 ) {
-    auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
-
-    auto& factory = gpulite::KernelFactory::instance(neighbors.device.device_id);
-
     size_t max_cells = std::max(n_points * MAX_CELLS_PER_PARTICLE, static_cast<size_t>(1));
     max_cells = std::min(DEFAULT_MAX_CELLS, max_cells);
 
@@ -357,25 +365,30 @@ void vesin::cuda::cell_list_neighbors(
         cl.d_sorted_shifts,
         cl.d_sorted_cell_indices
     );
+}
 
-    int32_t n_multiprocessors = 0;
-    GPULITE_CUDART_CALL(cudaDeviceGetAttribute(
-        &n_multiprocessors, cudaDevAttrMultiProcessorCount, neighbors.device.device_id
-    ));
-    n_multiprocessors = std::max(n_multiprocessors, 1);
-
+/// Count the pairs of each point after `build_cell_list()`, storing them in
+/// `extras->pair_counts.d_counts`.
+static void count_pairs(
+    gpulite::KernelFactory& factory,
+    CudaNeighborListExtras* extras,
+    size_t n_points,
+    const double d_box[3][3],
+    const bool d_periodic[3],
+    VesinOptions options,
+    int32_t n_multiprocessors
+) {
+    auto& cl = extras->cell_list;
     auto& counts = extras->pair_counts;
     counts.allocate(n_points, extras->stream);
 
     auto layout = count_layout(n_points, n_multiprocessors);
     auto* count_neighbors_kernel = VESIN_CELL_LIST_KERNEL(factory, count_neighbors_cell_list);
 
+    auto config = gpulite::LaunchConfig();
+    config.stream = extras->stream;
     config.gridDim = dim3((n_points + layout.points_per_block() - 1) / layout.points_per_block());
     config.blockDim = dim3(VESIN_CELL_LIST_BLOCK);
-
-    if (options.padded_to > 0) {
-        vesin::cuda::reset_padding_overflow(neighbors);
-    }
 
     count_neighbors_kernel->launch(
         config,
@@ -398,6 +411,36 @@ void vesin::cuda::cell_list_neighbors(
         extras->d_padding_max_neighbors,
         counts.d_counts
     );
+}
+
+static int32_t multiprocessor_count(int32_t device_id) {
+    int32_t n_multiprocessors = 0;
+    GPULITE_CUDART_CALL(cudaDeviceGetAttribute(
+        &n_multiprocessors, cudaDevAttrMultiProcessorCount, device_id
+    ));
+    return std::max(n_multiprocessors, 1);
+}
+
+void vesin::cuda::cell_list_neighbors(
+    const double (*d_points)[3],
+    size_t n_points,
+    const double d_box[3][3],
+    const bool d_periodic[3],
+    VesinOptions options,
+    bool all_periodic,
+    VesinNeighborList& neighbors
+) {
+    auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
+    auto& factory = gpulite::KernelFactory::instance(neighbors.device.device_id);
+    auto n_multiprocessors = multiprocessor_count(neighbors.device.device_id);
+
+    build_cell_list(factory, extras, d_points, n_points, d_box, d_periodic, options, all_periodic);
+    auto& cl = extras->cell_list;
+
+    if (options.padded_to > 0) {
+        vesin::cuda::reset_padding_overflow(neighbors);
+    }
+    count_pairs(factory, extras, n_points, d_box, d_periodic, options, n_multiprocessors);
 
     size_t n_pairs = 0;
     if (options.padded_to > 0) {
@@ -407,6 +450,7 @@ void vesin::cuda::cell_list_neighbors(
         vesin::cuda::check_padding_overflow(neighbors, n_points, options);
         n_pairs = n_points * options.padded_to;
     } else {
+        auto& counts = extras->pair_counts;
         n_pairs = vesin::cuda::pairs_offsets(factory, extras->stream, counts, extras->pinned, n_points, counts.d_offsets);
     }
 
@@ -416,9 +460,11 @@ void vesin::cuda::cell_list_neighbors(
     auto extra_pairs = std::min(n_pairs / 4, static_cast<size_t>(4096));
     vesin::cuda::allocate_output_buffers(neighbors, n_pairs, options, extra_pairs);
 
-    layout = fill_layout(n_points, n_pairs, n_multiprocessors);
+    auto layout = fill_layout(n_points, n_pairs, n_multiprocessors);
     auto* fill_neighbors_kernel = VESIN_CELL_LIST_KERNEL(factory, fill_neighbors_cell_list);
 
+    auto config = gpulite::LaunchConfig();
+    config.stream = extras->stream;
     config.gridDim = dim3((n_points + layout.points_per_block() - 1) / layout.points_per_block());
     config.blockDim = dim3(VESIN_CELL_LIST_BLOCK);
     fill_neighbors_kernel->launch(
@@ -441,7 +487,7 @@ void vesin::cuda::cell_list_neighbors(
         options.return_distances,
         options.return_vectors,
         static_cast<int32_t>(options.padded_to),
-        counts.d_offsets,
+        extras->pair_counts.d_offsets,
         neighbors.pairs,
         neighbors.shifts,
         neighbors.distances,
@@ -449,4 +495,98 @@ void vesin::cuda::cell_list_neighbors(
     );
 
     neighbors.length = n_pairs;
+}
+
+bool vesin::cuda::cell_list_candidates(
+    const double (*d_points)[3],
+    size_t n_points,
+    const double d_box[3][3],
+    const bool d_periodic[3],
+    VesinOptions options,
+    bool all_periodic,
+    VesinNeighborList& neighbors,
+    VerletCandidatesCUDA& candidates
+) {
+    assert(options.padded_to == 0);
+
+    auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
+    auto& factory = gpulite::KernelFactory::instance(neighbors.device.device_id);
+    auto n_multiprocessors = multiprocessor_count(neighbors.device.device_id);
+
+    build_cell_list(factory, extras, d_points, n_points, d_box, d_periodic, options, all_periodic);
+    auto& cl = extras->cell_list;
+
+    // Check that all the shifts can be packed before searching for pairs. The
+    // result is only read after counting the pairs, to avoid an additional
+    // synchronization.
+    GPULITE_CUDART_CALL(cudaMemsetAsync(cl.d_shift_bounds, 0, sizeof(int32_t) * 9, extras->stream));
+
+    auto config = gpulite::LaunchConfig();
+    config.stream = extras->stream;
+    config.gridDim = dim3(std::min((n_points + 255) / 256, static_cast<size_t>(1024)));
+    config.blockDim = dim3(256);
+
+    auto* bounds_kernel = VESIN_CELL_LIST_KERNEL(factory, pair_shift_bounds);
+    bounds_kernel->launch(
+        config,
+        cl.d_particle_shifts,
+        n_points,
+        d_periodic,
+        cl.d_grid_info,
+        cl.d_shift_bounds
+    );
+    GPULITE_CUDART_CALL(cudaMemcpyAsync(
+        extras->pinned->shift_bounds, cl.d_shift_bounds,
+        sizeof(int32_t) * 9, cudaMemcpyDeviceToHost, extras->stream
+    ));
+
+    count_pairs(factory, extras, n_points, d_box, d_periodic, options, n_multiprocessors);
+
+    candidates.allocate_points(n_points, extras->stream);
+    auto n_candidates = vesin::cuda::pairs_offsets(
+        factory, extras->stream, extras->pair_counts, extras->pinned, n_points, candidates.d_offsets
+    );
+
+    const auto* bounds = extras->pinned->shift_bounds;
+    for (size_t d = 0; d < 3; d++) {
+        // computed in 64-bit to avoid any overflow
+        auto max_shift = static_cast<int64_t>(bounds[d])
+                       + static_cast<int64_t>(bounds[3 + d])
+                       + static_cast<int64_t>(bounds[6 + d]);
+        if (max_shift > VESIN_MAX_PACKED_SHIFT) {
+            candidates.length = 0;
+            return false;
+        }
+    }
+
+    candidates.allocate(n_candidates, extras->stream);
+    candidates.length = n_candidates;
+
+    auto layout = fill_layout(n_points, n_candidates, n_multiprocessors);
+    auto* fill_kernel = VESIN_CELL_LIST_KERNEL(factory, fill_candidates_cell_list);
+
+    config.gridDim = dim3((n_points + layout.points_per_block() - 1) / layout.points_per_block());
+    config.blockDim = dim3(VESIN_CELL_LIST_BLOCK);
+    fill_kernel->launch(
+        config,
+        layout.row_lanes,
+        layout.point_lanes,
+        cl.d_wrapped_positions,
+        n_points,
+        d_box,
+        d_periodic,
+        cl.d_grid_info,
+        cl.d_stencil_rows,
+        cl.d_sorted_indices,
+        cl.d_sorted_shifts,
+        cl.d_sorted_cell_indices,
+        cl.cell_counts.d_offsets,
+        options.cutoff,
+        options.full,
+        candidates.d_offsets,
+        candidates.d_second,
+        candidates.d_shifts
+    );
+
+    return true;
 }

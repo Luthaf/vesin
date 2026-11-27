@@ -182,4 +182,48 @@ __global__ void fill_neighbors_cell_list(
     double (*vectors)[3]
 );
 
+// Alternative second pass, writing the pairs as candidates for the Verlet list
+// (see kernels/verlet.cuh). The shifts of the pairs must have been checked with
+// `pair_shift_bounds` first.
+__global__ void fill_candidates_cell_list(
+    int32 row_lanes,
+    int32 point_lanes,
+    const double* wrapped_positions,
+    size_t n_points,
+    const double box[3][3],
+    const bool periodic[3],
+    const VesinCudaCellGridInfo* grid_info,
+    const int32* stencil_rows,
+    const int32* sorted_indices,
+    const int32* sorted_shifts,
+    const int32* sorted_cell_indices,
+    const int32* cell_starts,
+    double cutoff,
+    bool full_list,
+    const int32* write_offsets,
+    int32* candidate_second,
+    uint32* candidate_shifts
+);
+
+// Bounds on the periodic shifts of the pairs found by the neighbor search. The
+// shift of a pair is `shift_i - shift_j + cell_shift`, where `shift_i` and
+// `shift_j` wrap the points inside the cell grid (see `assign_cell_indices`),
+// and `cell_shift` comes from the search stencil crossing the periodic
+// boundaries. For each direction `d`, this computes
+//
+//   - bounds[d] = max_i(shift_i[d] - shift_0[d]),
+//   - bounds[3 + d] = max_i(shift_0[d] - shift_i[d]),
+//   - bounds[6 + d] = max(abs(cell_shift[d])),
+//
+// so that all the pairs shifts are at most `bounds[d] + bounds[3 + d] +
+// bounds[6 + d]` in absolute value. `bounds` must be set to zero before
+// launching this kernel.
+__global__ void pair_shift_bounds(
+    const int32* particle_shifts,
+    size_t n_points,
+    const bool periodic[3],
+    const VesinCudaCellGridInfo* grid_info,
+    int32* bounds
+);
+
 #endif // VESIN_CUDA_CELL_LIST_CUH

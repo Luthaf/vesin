@@ -4,7 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "vesin.h"
+
 namespace vesin::cuda {
+
+struct BoxChecks;
 
 /// Should `VesinAutoAlgorithm` run the cell list for a search of `n_points`
 /// points walking `n_images` periodic images of each pair, rather than the
@@ -23,6 +27,16 @@ bool auto_use_cell_list(
     double n_images,
     double cutoff,
     double points_volume,
+    int32_t device_id
+);
+
+/// Should this calculation use the cell list rather than the brute force
+/// algorithm? This throws if the user explicitly asked for the brute force
+/// algorithm, but it can not handle this system.
+bool use_cell_list(
+    const BoxChecks& box_checks,
+    size_t n_points,
+    VesinOptions options,
     int32_t device_id
 );
 

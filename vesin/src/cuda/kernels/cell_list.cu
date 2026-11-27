@@ -1,5 +1,6 @@
 #include "cell_list.cuh"
 #include "geometry.cuh"
+#include "verlet.cuh"
 
 // Cell list neighbor finding: bin particles into cells, then search neighboring cells.
 // Particles are sorted by cell for memory coalescing. Multiple threads per particle
@@ -818,6 +819,8 @@ __global__ void scatter_particles(
 //   writes d_counts[orig_i].
 // Pass 2 (fill_neighbors_cell_list): same traversal, writes pairs/shifts/
 //   distances/vectors at pre-computed offsets from write_offsets[orig_i].
+//   When building the candidates of the Verlet list, this pass is replaced by
+//   fill_candidates_cell_list.
 //
 // The output is naturally sorted by orig_i (the prefix sum assigns contiguous
 // write slots per original atom), so no separate sort pass is needed.
@@ -1147,6 +1150,74 @@ __global__ void count_neighbors_cell_list(
     }
 }
 
+// Search the pairs of the point handled by `group`, and call `write(offset,
+// sorted_j, cell_shift_x, cell_shift_y, cell_shift_z, vector, distance2)` for
+// each of them. Each pair gets a different `offset`, handed out by
+// `shared_cursor` (the write cursor of the group in shared memory), which must
+// be initialized before calling this function. Once all the threads of the
+// group are done, `shared_cursor` points just after the last pair.
+template <typename Write>
+__device__ inline void write_pairs(
+    int32 row_lanes,
+    int32 point_lanes,
+    const ParticleGroup& group,
+    int32* shared_cursor,
+    const double* __restrict__ wrapped_positions,
+    const SharedCellGrid& grid,
+    const int32* __restrict__ stencil_rows,
+    const int32* __restrict__ sorted_cell_indices,
+    const int32* __restrict__ cell_starts,
+    double cutoff2,
+    bool full_list,
+    Write&& write
+) {
+    // The threads of a sub-group (see `traverse_neighbors`) are consecutive
+    // lanes of the same warp
+    const int32 lane = static_cast<int32>(threadIdx.x) % 32;
+    const int32 point_lane = group.thread_in_group % point_lanes;
+    const int32 sub_group_first_lane = lane - point_lane;
+    const uint32 sub_group_mask = (point_lanes == 32)
+        ? 0xffffffffU
+        : (((1U << (point_lanes % 32)) - 1U) << sub_group_first_lane);
+    const uint32 lower_lanes_mask = (1U << lane) - 1U;
+
+    traverse_neighbors(
+        row_lanes,
+        point_lanes,
+        group.sorted_i,
+        group.thread_in_group,
+        wrapped_positions,
+        grid,
+        stencil_rows,
+        sorted_cell_indices,
+        cell_starts,
+        cutoff2,
+        full_list,
+        [&](bool pass, int32 sorted_j, int32 cell_shift_x, int32 cell_shift_y, int32 cell_shift_z, double3 vector, double distance2) {
+            // Reserve slots for all the pairs found by this sub-group with
+            // a single atomic operation
+            uint32 ballot = __ballot_sync(sub_group_mask, static_cast<int32>(pass));
+            if (ballot == 0) {
+                return;
+            }
+
+            int32 leader = __ffs(static_cast<int32>(ballot)) - 1;
+            int32 offset = 0;
+            if (lane == leader) {
+                offset = atomicAdd(shared_cursor, __popc(ballot));
+            }
+            offset = __shfl_sync(sub_group_mask, offset, leader);
+
+            if (!pass) {
+                return;
+            }
+            offset += __popc(ballot & lower_lanes_mask);
+
+            write(offset, sorted_j, cell_shift_x, cell_shift_y, cell_shift_z, vector, distance2);
+        }
+    );
+}
+
 // Pass 2: fill output arrays at pre-computed offsets.
 __global__ void fill_neighbors_cell_list(
     int32 row_lanes,
@@ -1206,43 +1277,14 @@ __global__ void fill_neighbors_cell_list(
     load_cell_grid(grid, box, periodic, grid_info, full_list);
     __syncthreads();
 
-    // The threads of a sub-group (see `traverse_neighbors`) are consecutive
-    // lanes of the same warp
-    const int32 lane = static_cast<int32>(threadIdx.x) % 32;
-    const int32 point_lane = group.thread_in_group % point_lanes;
-    const int32 sub_group_first_lane = lane - point_lane;
-    const uint32 sub_group_mask = (point_lanes == 32)
-        ? 0xffffffffU
-        : (((1U << (point_lanes % 32)) - 1U) << sub_group_first_lane);
-    const uint32 lower_lanes_mask = (1U << lane) - 1U;
-
-    auto write_pair = [&](int32 offset, int32 sorted_j, int32 cell_shift_x, int32 cell_shift_y, int32 cell_shift_z, double3 vector, double distance2) {
-        int32 point_j = sorted_indices[sorted_j];
-        pair_indices[offset][0] = point_i;
-        pair_indices[offset][1] = point_j;
-        if (return_shifts) {
-            shifts_out[offset][0] = shift_i_x - sorted_shifts[sorted_j * 3 + 0] + cell_shift_x;
-            shifts_out[offset][1] = shift_i_y - sorted_shifts[sorted_j * 3 + 1] + cell_shift_y;
-            shifts_out[offset][2] = shift_i_z - sorted_shifts[sorted_j * 3 + 2] + cell_shift_z;
-        }
-        if (return_distances) {
-            distances[offset] = sqrt(distance2);
-        }
-        if (return_vectors) {
-            vectors[offset][0] = vector.x;
-            vectors[offset][1] = vector.y;
-            vectors[offset][2] = vector.z;
-        }
-    };
-
     // Threads past the end of the system can not return early, since they
     // still need to reach the barrier below when padding.
     if (active) {
-        traverse_neighbors(
+        write_pairs(
             row_lanes,
             point_lanes,
-            group.sorted_i,
-            group.thread_in_group,
+            group,
+            &shared_cursors[group.slot],
             wrapped_positions,
             grid,
             stencil_rows,
@@ -1250,27 +1292,23 @@ __global__ void fill_neighbors_cell_list(
             cell_starts,
             cutoff * cutoff,
             full_list,
-            [&](bool pass, int32 sorted_j, int32 cell_shift_x, int32 cell_shift_y, int32 cell_shift_z, double3 vector, double distance2) {
-                // Reserve slots for all the pairs found by this sub-group with
-                // a single atomic operation
-                uint32 ballot = __ballot_sync(sub_group_mask, static_cast<int32>(pass));
-                if (ballot == 0) {
-                    return;
+            [&](int32 offset, int32 sorted_j, int32 cell_shift_x, int32 cell_shift_y, int32 cell_shift_z, double3 vector, double distance2) {
+                int32 point_j = sorted_indices[sorted_j];
+                pair_indices[offset][0] = point_i;
+                pair_indices[offset][1] = point_j;
+                if (return_shifts) {
+                    shifts_out[offset][0] = shift_i_x - sorted_shifts[sorted_j * 3 + 0] + cell_shift_x;
+                    shifts_out[offset][1] = shift_i_y - sorted_shifts[sorted_j * 3 + 1] + cell_shift_y;
+                    shifts_out[offset][2] = shift_i_z - sorted_shifts[sorted_j * 3 + 2] + cell_shift_z;
                 }
-
-                int32 leader = __ffs(static_cast<int32>(ballot)) - 1;
-                int32 offset = 0;
-                if (lane == leader) {
-                    offset = atomicAdd(&shared_cursors[group.slot], __popc(ballot));
+                if (return_distances) {
+                    distances[offset] = sqrt(distance2);
                 }
-                offset = __shfl_sync(sub_group_mask, offset, leader);
-
-                if (!pass) {
-                    return;
+                if (return_vectors) {
+                    vectors[offset][0] = vector.x;
+                    vectors[offset][1] = vector.y;
+                    vectors[offset][2] = vector.z;
                 }
-                offset += __popc(ballot & lower_lanes_mask);
-
-                write_pair(offset, sorted_j, cell_shift_x, cell_shift_y, cell_shift_z, vector, distance2);
             }
         );
     }
@@ -1301,6 +1339,135 @@ __global__ void fill_neighbors_cell_list(
                     vectors[offset][2] = 0.0;
                 }
             }
+        }
+    }
+}
+
+// Same as `fill_neighbors_cell_list`, but writing the pairs as Verlet list
+// candidates (see kernels/verlet.cuh).
+__global__ void fill_candidates_cell_list(
+    int32 row_lanes,
+    int32 point_lanes,
+    const double* __restrict__ wrapped_positions,
+    size_t n_points,
+    const double box[3][3],
+    const bool periodic[3],
+    const VesinCudaCellGridInfo* __restrict__ grid_info,
+    const int32* __restrict__ stencil_rows,
+    const int32* __restrict__ sorted_indices,
+    const int32* __restrict__ sorted_shifts,
+    const int32* __restrict__ sorted_cell_indices,
+    const int32* __restrict__ cell_starts,
+    double cutoff,
+    bool full_list,
+    const int32* __restrict__ write_offsets,
+    int32* __restrict__ candidate_second,
+    uint32* __restrict__ candidate_shifts
+) {
+    const int32 threads_per_point = row_lanes * point_lanes;
+
+    // see `fill_neighbors_cell_list`
+    __shared__ int32 shared_cursors[VESIN_CELL_LIST_BLOCK];
+    __shared__ SharedCellGrid grid;
+
+    auto group = particle_group(threads_per_point);
+    bool active = static_cast<size_t>(group.sorted_i) < n_points;
+
+    int32 shift_i_x = 0;
+    int32 shift_i_y = 0;
+    int32 shift_i_z = 0;
+    if (active) {
+        shift_i_x = sorted_shifts[group.sorted_i * 3 + 0];
+        shift_i_y = sorted_shifts[group.sorted_i * 3 + 1];
+        shift_i_z = sorted_shifts[group.sorted_i * 3 + 2];
+
+        if (group.thread_in_group == 0) {
+            shared_cursors[group.slot] = write_offsets[sorted_indices[group.sorted_i]];
+        }
+    }
+    load_cell_grid(grid, box, periodic, grid_info, full_list);
+    __syncthreads();
+
+    if (!active) {
+        return;
+    }
+
+    write_pairs(
+        row_lanes,
+        point_lanes,
+        group,
+        &shared_cursors[group.slot],
+        wrapped_positions,
+        grid,
+        stencil_rows,
+        sorted_cell_indices,
+        cell_starts,
+        cutoff * cutoff,
+        full_list,
+        [&](int32 offset, int32 sorted_j, int32 cell_shift_x, int32 cell_shift_y, int32 cell_shift_z, double3, double) {
+            // `pair_shift_bounds` checked that all the shifts can be packed
+            // before searching for pairs
+            candidate_second[offset] = sorted_indices[sorted_j];
+            candidate_shifts[offset] = pack_shift(
+                shift_i_x - sorted_shifts[sorted_j * 3 + 0] + cell_shift_x,
+                shift_i_y - sorted_shifts[sorted_j * 3 + 1] + cell_shift_y,
+                shift_i_z - sorted_shifts[sorted_j * 3 + 2] + cell_shift_z
+            );
+        }
+    );
+}
+
+__global__ void pair_shift_bounds(
+    const int32* __restrict__ particle_shifts,
+    size_t n_points,
+    const bool periodic[3],
+    const VesinCudaCellGridInfo* __restrict__ grid_info,
+    int32* __restrict__ bounds
+) {
+    __shared__ int32 shared_bounds[6];
+    if (threadIdx.x < 6) {
+        shared_bounds[threadIdx.x] = 0;
+    }
+    __syncthreads();
+
+    // Take the shifts relative to the one of the first point, so that zero is
+    // always a valid starting value for both the largest and smallest shifts.
+    const int32 reference[3] = {particle_shifts[0], particle_shifts[1], particle_shifts[2]};
+    int32 local[6] = {0, 0, 0, 0, 0, 0};
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_points; i += gridDim.x * blockDim.x) {
+        for (int32 d = 0; d < 3; d++) {
+            int32 delta = particle_shifts[i * 3 + d] - reference[d];
+            local[d] = max(local[d], delta);
+            local[3 + d] = max(local[3 + d], -delta);
+        }
+    }
+
+    for (int32 v = 0; v < 6; v++) {
+        int32 value = local[v];
+        for (int32 offset = 16; offset > 0; offset /= 2) {
+            value = max(value, __shfl_xor_sync(0xffffffff, value, offset));
+        }
+        if (threadIdx.x % 32 == 0 && value != 0) {
+            atomicMax(&shared_bounds[v], value);
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 6 && shared_bounds[threadIdx.x] != 0) {
+        atomicMax(&bounds[threadIdx.x], shared_bounds[threadIdx.x]);
+    }
+
+    if (blockIdx.x == 0 && threadIdx.x < 3) {
+        // The stencil covers offsets in `[-n_search, n_search]` around all the
+        // cells in `[0, n_cells - 1]`, so the most negative shift is
+        // `floor(-n_search / n_cells)`, and the most positive one
+        // `floor((n_cells - 1 + n_search) / n_cells)`. Both are
+        // `ceil(n_search / n_cells)` in absolute value.
+        int32 d = static_cast<int32>(threadIdx.x);
+        if (periodic[d]) {
+            int32 n_cells = grid_info->n_cells[d];
+            int32 n_search = grid_info->n_search[d];
+            bounds[6 + d] = (n_search + n_cells - 1) / n_cells;
         }
     }
 }

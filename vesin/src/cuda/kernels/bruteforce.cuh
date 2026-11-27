@@ -59,6 +59,39 @@ __global__ void brute_force_full(
     int32* pairs_per_point
 );
 
+// First pass of the brute force search for Verlet list candidates (see
+// kernels/verlet.cuh): count the pairs of each point in `counts`, which must be
+// set to zero before. If the shift of any pair can not be packed with
+// `pack_shift`, this sets `overflow_flag` to 1.
+__global__ void brute_force_count_candidates(
+    const double (*points)[3],
+    const double box[3][3],
+    const double inv_box[3][3],
+    const bool periodic[3],
+    const int32 n_search[3],
+    double cutoff2,
+    bool full_list,
+    int32* counts,
+    int32* overflow_flag
+);
+
+// Second pass of the brute force search for Verlet list candidates: write the
+// candidates of each point `i` starting at `offsets[i]`. `cursors` must be set
+// to zero before, and is used to give a different slot to each pair.
+__global__ void fill_candidates_brute_force(
+    const double (*points)[3],
+    const double box[3][3],
+    const double inv_box[3][3],
+    const bool periodic[3],
+    const int32 n_search[3],
+    double cutoff2,
+    bool full_list,
+    const int32* offsets,
+    int32* cursors,
+    int32* candidate_second,
+    uint32* candidate_shifts
+);
+
 // Block size of `analyze_box`, which must be launched with a single block. This
 // must be a power of two for the reduction, and is used to size shared memory.
 #define VESIN_ANALYZE_BOX_BLOCK 256

@@ -31,6 +31,7 @@ struct PinnedReadback {
     int32_t rebuild;
     int32_t padding_overflow;
     int32_t padding_max_neighbors;
+    int32_t shift_bounds[9];
 };
 
 /// Extra CUDA allocation metadata stored in `VesinNeighborList::opaque`.
@@ -64,7 +65,7 @@ struct CudaNeighborListExtras {
     int32_t* d_padding_max_neighbors = nullptr;
 
     /// Per-point number of pairs written so far, used with `padded_to` by the
-    /// paths writing pairs with atomics (brute force and Verlet)
+    /// brute force path, which writes pairs with atomics
     int32_t* d_pairs_per_point = nullptr;
     size_t pairs_per_point_capacity = 0;
 

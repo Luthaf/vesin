@@ -614,6 +614,77 @@ TEST_CASE("CUDA current device") {
     check_cuda(cudaFree(d_periodic));
 }
 
+TEST_CASE("CUDA Verlet list with large periodic shifts") {
+    int32_t n_devices = 0;
+    check_cuda(cudaGetDeviceCount(&n_devices));
+    REQUIRE(n_devices > 0);
+    check_cuda(cudaSetDevice(0));
+
+    double box[3][3] = {{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}};
+    bool periodic[3] = {true, true, true};
+
+    double (*d_points)[3] = nullptr;
+    double (*d_box)[3] = nullptr;
+    bool* d_periodic = nullptr;
+    check_cuda(cudaMalloc(&d_points, sizeof(double[3]) * 2));
+    check_cuda(cudaMalloc(&d_box, sizeof(double) * 9));
+    check_cuda(cudaMalloc(&d_periodic, sizeof(bool) * 3));
+    check_cuda(cudaMemcpy(d_box, box, sizeof(double) * 9, cudaMemcpyHostToDevice));
+    check_cuda(cudaMemcpy(d_periodic, periodic, sizeof(bool) * 3, cudaMemcpyHostToDevice));
+
+    auto compute = [&](double skin) {
+        auto options = VesinOptions();
+        options.cutoff = 0.25;
+        options.skin = skin;
+        options.full = true;
+        options.return_shifts = true;
+        options.return_distances = true;
+        options.return_vectors = true;
+
+        auto neighbors = VesinNeighborList();
+        // call twice, to use the Verlet cache if any
+        for (size_t i = 0; i < 2; i++) {
+            const char* error_message = nullptr;
+            auto status = vesin_neighbors(
+                d_points, 2, d_box, d_periodic, {VesinCUDA, 0}, nullptr, options, &neighbors, &error_message
+            );
+            if (status != VESIN_SUCCESS) {
+                FAIL(error_message);
+            }
+        }
+
+        auto outputs = all_outputs(neighbors, nullptr);
+        vesin_free(&neighbors);
+        return outputs;
+    };
+
+    // the second point is wrapped back into the box with a shift of 600 along
+    // x, which can not be stored in the Verlet list candidates, and the Verlet
+    // list falls back to the cell list. The other points can be cached.
+    for (double x : {600.2, 5.2}) {
+        double points[2][3] = {{0.1, 0.1, 0.1}, {x, 0.1, 0.1}};
+        check_cuda(cudaMemcpy(d_points, points, sizeof(double[3]) * 2, cudaMemcpyHostToDevice));
+
+        auto reference = compute(0.0);
+        auto verlet = compute(0.2);
+
+        // the two points are neighbors through the periodic boundaries
+        REQUIRE(reference.size() == 2);
+        REQUIRE(verlet.size() == reference.size());
+        for (size_t i = 0; i < reference.size(); i++) {
+            for (size_t k = 0; k < 9; k++) {
+                // pairs and shifts are exact, distances and vectors can differ
+                // by rounding errors
+                CHECK(std::abs(verlet[i][k] - reference[i][k]) < 1e-9);
+            }
+        }
+    }
+
+    check_cuda(cudaFree(d_points));
+    check_cuda(cudaFree(d_box));
+    check_cuda(cudaFree(d_periodic));
+}
+
 #else
 
 TEST_CASE("CUDA tests are disabled") {}

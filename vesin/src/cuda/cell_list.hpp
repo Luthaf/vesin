@@ -16,6 +16,8 @@ struct VesinCudaCellGridInfo;
 
 namespace vesin::cuda {
 
+struct VerletCandidatesCUDA;
+
 /// Most blocks used for the first pass of the bounding box reduction. The
 /// second pass reduces this many partials in a single block, and the scratch
 /// buffer holding them is allocated once at this size (48 kB).
@@ -55,6 +57,9 @@ struct CellListBuffersCUDA {
     // [MAX_BOUNDING_BOX_BLOCKS * 6] per-block partial bounding boxes
     double* d_bbox_partials = nullptr;
 
+    // [9] bounds on the periodic shifts of the pairs, see `pair_shift_bounds`
+    int32_t* d_shift_bounds = nullptr;
+
     void allocate(size_t n_points, size_t n_cells, cudaStream_t stream);
 
     CellListBuffersCUDA() = default;
@@ -82,6 +87,24 @@ void cell_list_neighbors(
     VesinOptions options,
     bool all_periodic,
     VesinNeighborList& neighbors
+);
+
+/// Compute all the pairs within `options.cutoff` with the cell list, storing
+/// them as Verlet list candidates in `candidates`. Returns `false` if some of
+/// the pairs could not be represented in `VerletCandidatesCUDA` (very large
+/// periodic shifts), in which case `candidates` is invalid.
+///
+/// Like for `cell_list_neighbors`, `check_box` must have been called before
+/// this function.
+bool cell_list_candidates(
+    const double (*d_points)[3],
+    size_t n_points,
+    const double d_box[3][3],
+    const bool d_periodic[3],
+    VesinOptions options,
+    bool all_periodic,
+    VesinNeighborList& neighbors,
+    VerletCandidatesCUDA& candidates
 );
 
 } // namespace vesin::cuda

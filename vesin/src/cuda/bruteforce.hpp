@@ -8,6 +8,8 @@
 
 namespace vesin::cuda {
 
+struct VerletCandidatesCUDA;
+
 /// Properties of the box, computed on the device by `check_box`.
 struct BoxChecks {
     /// Is the box periodic in all three directions?
@@ -48,6 +50,24 @@ void brute_force_neighbors(
     const bool d_periodic[3],
     VesinOptions options,
     VesinNeighborList& neighbors
+);
+
+/// Compute all the pairs within `options.cutoff` with the brute force
+/// algorithm, storing them as Verlet list candidates in `candidates`. Returns
+/// `false` if some of the pairs could not be represented in
+/// `VerletCandidatesCUDA` (very large periodic shifts), in which case
+/// `candidates` is invalid.
+///
+/// Like for `brute_force_neighbors`, `check_box` must have been called before
+/// this function.
+bool brute_force_candidates(
+    const double (*d_points)[3],
+    size_t n_points,
+    const double d_box[3][3],
+    const bool d_periodic[3],
+    VesinOptions options,
+    VesinNeighborList& neighbors,
+    VerletCandidatesCUDA& candidates
 );
 
 } // namespace vesin::cuda

@@ -1,16 +1,20 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cassert>
 
 #include <algorithm>
 #include <chrono>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <gpulite/gpulite.hpp>
 
+#include "./bruteforce.hpp"
 #include "./neighbors.hpp"
 #include "./pick_algo.hpp"
 #include "./utils.hpp"
@@ -276,6 +280,8 @@ bool vesin::cuda::auto_use_cell_list(
     double points_volume,
     int32_t device_id
 ) {
+    assert(std::isfinite(points_volume) && points_volume > 0.0);
+
     // Past the brute force kernels' own limits the cell list is the only one
     // that can run at all.
     if (n_points > VESIN_MAX_BRUTE_FORCE_POINTS || n_images > VESIN_MAX_BRUTE_FORCE_IMAGES) {
@@ -288,4 +294,47 @@ bool vesin::cuda::auto_use_cell_list(
     // `fmin`/`fmax` ignore NaN, so a degenerate volume ends up on the lower
     // bound, and picks the cell list, which can handle any system.
     return n_points >= std::fmin(std::fmax(n_crossover, MIN_CROSSOVER_POINTS), MAX_CROSSOVER_POINTS);
+}
+
+bool vesin::cuda::use_cell_list(
+    const BoxChecks& box_checks,
+    size_t n_points,
+    VesinOptions options,
+    int32_t device_id
+) {
+    switch (options.algorithm) {
+    case VesinBruteForce: {
+        if (n_points > VESIN_MAX_BRUTE_FORCE_POINTS) {
+            throw std::runtime_error(
+                "too many points (" + std::to_string(n_points) + ") for the "
+                "brute force algorithm (the limit is " + std::to_string(VESIN_MAX_BRUTE_FORCE_POINTS) + "); "
+                "use the cell list instead"
+            );
+        }
+
+        if (box_checks.n_images > VESIN_MAX_BRUTE_FORCE_IMAGES) {
+            throw std::runtime_error(
+                "the cutoff (" + std::to_string(options.cutoff) + ") is so large "
+                "compared to the box that the brute force algorithm would have "
+                "to check " + std::to_string(box_checks.n_images) + " periodic images of "
+                "every pair of points (the limit is " +
+                std::to_string(VESIN_MAX_BRUTE_FORCE_IMAGES) + "); use the cell list "
+                "instead"
+            );
+        }
+
+        return false;
+    }
+    case VesinCellList:
+        return true;
+    case VesinAutoAlgorithm:
+    default:
+        return auto_use_cell_list(
+            static_cast<double>(n_points),
+            static_cast<double>(box_checks.n_images),
+            options.cutoff,
+            box_checks.points_volume,
+            device_id
+        );
+    }
 }

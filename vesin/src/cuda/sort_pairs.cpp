@@ -98,8 +98,8 @@ void SortBuffers::allocate(
 }
 
 // Reorder the output pair list (and any optional aligned outputs) so that pairs
-// come out sorted by the first particle index. Used by the bruteforce and
-// Verlet paths — the cell-list path produces output already sorted.
+// come out sorted by the first particle index. Used by the bruteforce path,
+// the cell list and Verlet paths produce output already sorted.
 void vesin::cuda::sort_pairs(
     size_t n_points,
     VesinOptions options,

@@ -1,5 +1,6 @@
 #include "bruteforce.cuh"
 #include "geometry.cuh"
+#include "verlet.cuh"
 
 __device__ inline size_t atomicAdd_size_t(size_t* address, size_t val) {
     return static_cast<size_t>(atomicAdd(
@@ -23,7 +24,7 @@ __device__ inline size_t atomicAdd_size_t(size_t* address, size_t val) {
 // from the plain inverse along non-periodic directions, which never take a
 // non-zero shift.
 template <typename Emit>
-__device__ inline void brute_force_images(
+__device__ inline void foreach_brute_force_images(
     const double (*__restrict__ points)[3],
     const double (*__restrict__ box)[3],
     const double (*__restrict__ inv_box)[3],
@@ -131,7 +132,7 @@ __global__ void brute_force_half(
     size_t max_pairs,
     int32* overflow_flag
 ) {
-    brute_force_images(
+    foreach_brute_force_images(
         points,
         box,
         inv_box,
@@ -220,7 +221,7 @@ __global__ void brute_force_full(
     int32* pairs_per_point
 ) {
     // One thread per unordered pair, writing out both (i, j) and (j, i)
-    brute_force_images(
+    foreach_brute_force_images(
         points,
         box,
         inv_box,
@@ -281,6 +282,109 @@ __global__ void brute_force_full(
                 double dist = sqrt(dist2);
                 distances[idx] = dist;
                 distances[idx + 1] = dist;
+            }
+        }
+    );
+}
+
+__global__ void brute_force_count_candidates(
+    const double (*__restrict__ points)[3],
+    const double (*__restrict__ box)[3],
+    const double (*__restrict__ inv_box)[3],
+    const bool* __restrict__ periodic,
+    const int32* __restrict__ n_search,
+    double cutoff2,
+    bool full_list,
+    int32* __restrict__ counts,
+    int32* __restrict__ overflow_flag
+) {
+    // All the images of this thread's pair are counted together, since they
+    // go to the same points
+    size_t pair_i = 0;
+    int32 n_images = 0;
+    bool overflow = false;
+    foreach_brute_force_images(
+        points,
+        box,
+        inv_box,
+        periodic,
+        n_search,
+        cutoff2,
+        [&](size_t i, size_t, int3 shift, double3, double) {
+            pair_i = i;
+            n_images += 1;
+            overflow = overflow || !can_pack_shift(shift.x, shift.y, shift.z);
+        }
+    );
+
+    if (overflow) {
+        *overflow_flag = 1;
+    }
+
+    // Half lists store the pair with the first point `i <= j`
+    if (n_images != 0) {
+        atomicAdd(&counts[pair_i], n_images);
+    }
+
+    if (!full_list) {
+        return;
+    }
+
+    // In full lists, the pair is also stored with `j` as the first point.
+    // `j = blockIdx.y` is the same for the whole block, so we sum over the
+    // block and use a single atomic instead of one per thread: these all
+    // target the same address and would be serialized. Every thread of the
+    // block gets here, including the ones `brute_force_images` skipped.
+    __shared__ int32 block_images;
+    if (threadIdx.x == 0) {
+        block_images = 0;
+    }
+    __syncthreads();
+
+    for (int32 offset = 16; offset > 0; offset /= 2) {
+        n_images += __shfl_xor_sync(0xffffffff, n_images, offset);
+    }
+    if (threadIdx.x % 32 == 0 && n_images != 0) {
+        atomicAdd(&block_images, n_images);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0 && block_images != 0) {
+        atomicAdd(&counts[blockIdx.y], block_images);
+    }
+}
+
+__global__ void fill_candidates_brute_force(
+    const double (*__restrict__ points)[3],
+    const double (*__restrict__ box)[3],
+    const double (*__restrict__ inv_box)[3],
+    const bool* __restrict__ periodic,
+    const int32* __restrict__ n_search,
+    double cutoff2,
+    bool full_list,
+    const int32* __restrict__ offsets,
+    int32* __restrict__ cursors,
+    int32* __restrict__ candidate_second,
+    uint32* __restrict__ candidate_shifts
+) {
+    foreach_brute_force_images(
+        points,
+        box,
+        inv_box,
+        periodic,
+        n_search,
+        cutoff2,
+        [&](size_t i, size_t j, int3 shift, double3, double) {
+            // `brute_force_count_candidates` checked that all the shifts can
+            // be packed
+            int32 k = offsets[i] + atomicAdd(&cursors[i], 1);
+            candidate_second[k] = static_cast<int32>(j);
+            candidate_shifts[k] = pack_shift(shift.x, shift.y, shift.z);
+
+            if (full_list) {
+                k = offsets[j] + atomicAdd(&cursors[j], 1);
+                candidate_second[k] = static_cast<int32>(i);
+                candidate_shifts[k] = pack_shift(-shift.x, -shift.y, -shift.z);
             }
         }
     );

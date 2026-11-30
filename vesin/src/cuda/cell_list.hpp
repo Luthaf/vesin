@@ -8,6 +8,8 @@
 
 #include "vesin.h"
 
+#include "./scan.hpp"
+
 // defined in kernels/cell_list.cuh
 struct VesinCudaCellGridKey;
 struct VesinCudaCellGridInfo;
@@ -28,30 +30,18 @@ struct CellListBuffersCUDA {
     int32_t* d_cell_indices = nullptr;    // [points_capacity] linear cell index per particle
     int32_t* d_particle_shifts = nullptr; // [points_capacity * 3] shift applied to wrap into cell
 
-    // Per-cell arrays (device). `d_cell_starts` has one more entry than there
-    // are cells, so that the points of cell `c` are in `[d_cell_starts[c],
-    // d_cell_starts[c + 1])`.
-    int32_t* d_cell_counts = nullptr;  // [cells_capacity] number of particles in each cell
-    int32_t* d_cell_starts = nullptr;  // [cells_capacity] starting index in sorted arrays
+    // Number of points in each cell, and the index of the first point of each
+    // cell in the sorted arrays below. There is one more entry than there are
+    // cells, so that the points of cell `c` are in `[cell_counts.d_offsets[c],
+    // cell_counts.d_offsets[c + 1])`.
+    CountsPrefixSumCUDA cell_counts;
     int32_t* d_cell_offsets = nullptr; // [cells_capacity] working copy for scatter
-
-    // Scratch for the multi-block scan of d_cell_counts → d_cell_starts
-    int32_t* d_cell_block_totals = nullptr;  // [ceil(cells_capacity/1024)]
-    int32_t* d_cell_block_offsets = nullptr; // [ceil(cells_capacity/1024)]
-    int32_t* d_cell_block_totals2 = nullptr; // [ceil(n_blocks1/1024)]
 
     // Sorted particle data (device, for coalesced memory access)
     double* d_wrapped_positions = nullptr;    // [points_capacity * 3] positions wrapped into cell
     int32_t* d_sorted_indices = nullptr;      // [points_capacity] original particle indices
     int32_t* d_sorted_shifts = nullptr;       // [points_capacity * 3] shifts for sorted particles
     int32_t* d_sorted_cell_indices = nullptr; // [points_capacity] cell indices in sorted order
-
-    // Two-pass count/fill scratch (device)
-    int32_t* d_counts = nullptr;          // [points_capacity] per-atom neighbor count (pass 1)
-    int32_t* d_write_offsets = nullptr;    // [points_capacity + 1] per-atom write offset (prefix sum)
-    int32_t* d_block_totals = nullptr;     // [ceil(points_capacity/1024)] multi-block scan scratch
-    int32_t* d_block_offsets = nullptr;    // [ceil(points_capacity/1024)] level-2 scan scratch
-    int32_t* d_block_totals2 = nullptr;    // [ceil(n_blocks1/1024)] level-2 block totals (≤256 elts)
 
     // Cell grid and search stencil, computed on device by `compute_cell_grid`
     // (see kernels/cell_list.cuh)

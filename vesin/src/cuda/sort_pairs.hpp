@@ -17,20 +17,8 @@ struct SortBuffers {
     double* d_distances_tmp = nullptr;    // [capacity] temporary distances for sorting
     double (*d_vectors_tmp)[3] = nullptr; // [capacity * 3] temporary vectors for sorting
 
-    // Counting sort over the first index of each pair: how many pairs each
-    // point owns, and where the pairs of each point start in the output.
-    size_t points_capacity = 0;          // Capacity for the per-point arrays below
-    int32_t* d_counts = nullptr;         // [points_capacity] pairs per point
-    int32_t* d_offsets = nullptr;        // [points_capacity] exclusive scan of d_counts
-
-    // Scratch for the multi-block scan of d_counts → d_offsets
-    int32_t* d_block_totals = nullptr;  // [ceil(points_capacity/1024)]
-    int32_t* d_block_offsets = nullptr; // [ceil(points_capacity/1024)]
-    int32_t* d_block_totals2 = nullptr; // [ceil(n_blocks1/1024)]
-
     void allocate(
         size_t n_pairs,
-        size_t n_points,
         bool return_shifts,
         bool return_distances,
         bool return_vectors,

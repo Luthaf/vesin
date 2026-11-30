@@ -5,7 +5,7 @@
 
 #include "integer.cuh"
 
-// `device_exclusive_scan` in cuda/scan.cpp sizes its launches from these.
+// `CountsPrefixSumCUDA::scan` in cuda/scan.cpp sizes its launches from these.
 // `VESIN_SCAN_THREADS` is the required block size -- the phases size
 // `scan_data` from it and index up to `VESIN_SCAN_THREADS - 1`, so a smaller
 // block would read uninitialized shared memory instead of failing -- and

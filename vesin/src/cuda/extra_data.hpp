@@ -9,6 +9,7 @@
 #include "../outputs.hpp"
 
 #include "./cell_list.hpp"
+#include "./scan.hpp"
 #include "./sort_pairs.hpp"
 #include "./verlet.hpp"
 
@@ -72,6 +73,10 @@ struct CudaNeighborListExtras {
 
     /// Cell list buffers (allocated on demand for large systems)
     CellListBuffersCUDA cell_list;
+
+    /// Number of pairs of each point and their prefix sum, for all the
+    /// algorithms writing pairs in two passes
+    CountsPrefixSumCUDA pair_counts;
 
     /// Box parameters computed by `analyze_box`
     int32_t* d_n_search = nullptr;     // [3] periodic images to walk per direction

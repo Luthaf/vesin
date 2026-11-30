@@ -817,7 +817,7 @@ __global__ void scatter_particles(
 // Pass 1 (count_neighbors_cell_list): counts the neighbors of each point and
 //   writes d_counts[orig_i].
 // Pass 2 (fill_neighbors_cell_list): same traversal, writes pairs/shifts/
-//   distances/vectors at pre-computed offsets from d_write_offsets[orig_i].
+//   distances/vectors at pre-computed offsets from write_offsets[orig_i].
 //
 // The output is naturally sorted by orig_i (the prefix sum assigns contiguous
 // write slots per original atom), so no separate sort pass is needed.

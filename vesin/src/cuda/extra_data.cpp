@@ -65,6 +65,7 @@ CudaNeighborListExtras& CudaNeighborListExtras::operator=(CudaNeighborListExtras
         }
 
         this->cell_list = std::move(other.cell_list);
+        this->pair_counts = std::move(other.pair_counts);
         this->sort_buffers = std::move(other.sort_buffers);
         this->verlet_cache = std::move(other.verlet_cache);
 

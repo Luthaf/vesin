@@ -10,8 +10,6 @@
 #include "./scan.hpp"
 #include "./sort_pairs.hpp"
 
-#include "kernels/scan.cuh"
-
 using namespace vesin::cuda;
 
 #include "kernels/sort_pairs.cuh"
@@ -29,11 +27,6 @@ SortBuffers::~SortBuffers() {
         GPULITE_CUDART_CALL(cudaFree(this->d_shifts_tmp));
         GPULITE_CUDART_CALL(cudaFree(this->d_distances_tmp));
         GPULITE_CUDART_CALL(cudaFree(this->d_vectors_tmp));
-        GPULITE_CUDART_CALL(cudaFree(this->d_counts));
-        GPULITE_CUDART_CALL(cudaFree(this->d_offsets));
-        GPULITE_CUDART_CALL(cudaFree(this->d_block_totals));
-        GPULITE_CUDART_CALL(cudaFree(this->d_block_offsets));
-        GPULITE_CUDART_CALL(cudaFree(this->d_block_totals2));
     } catch (const std::runtime_error& e) {
         std::cerr << "Error freeing CUDA buffers: " << e.what() << std::endl;
     }
@@ -62,39 +55,17 @@ SortBuffers& SortBuffers::operator=(SortBuffers&& other) noexcept {
 
         this->d_vectors_tmp = other.d_vectors_tmp;
         other.d_vectors_tmp = nullptr;
-
-        this->points_capacity = other.points_capacity;
-        other.points_capacity = 0;
-
-        this->d_counts = other.d_counts;
-        other.d_counts = nullptr;
-
-        this->d_offsets = other.d_offsets;
-        other.d_offsets = nullptr;
-
-        this->d_block_totals = other.d_block_totals;
-        other.d_block_totals = nullptr;
-
-        this->d_block_offsets = other.d_block_offsets;
-        other.d_block_offsets = nullptr;
-
-        this->d_block_totals2 = other.d_block_totals2;
-        other.d_block_totals2 = nullptr;
     }
     return *this;
 }
 
 void SortBuffers::allocate(
     size_t n_pairs,
-    size_t n_points,
     bool return_shifts,
     bool return_distances,
     bool return_vectors,
     cudaStream_t stream
 ) {
-    // The per-pair and per-point arrays are sized by different quantities and
-    // grown independently, so that getting more pairs does not throw away a
-    // per-point buffer that is still big enough, and vice versa.
     if (this->capacity < n_pairs) {
         GPULITE_CUDART_CALL(cudaFreeAsync(this->d_pairs_tmp, stream));
         GPULITE_CUDART_CALL(cudaFreeAsync(this->d_shifts_tmp, stream));
@@ -124,32 +95,6 @@ void SortBuffers::allocate(
     if (return_vectors && this->d_vectors_tmp == nullptr) {
         GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_vectors_tmp, sizeof(double) * this->capacity * 3, stream));
     }
-
-    if (this->points_capacity < n_points) {
-        GPULITE_CUDART_CALL(cudaFreeAsync(this->d_counts, stream));
-        GPULITE_CUDART_CALL(cudaFreeAsync(this->d_offsets, stream));
-        GPULITE_CUDART_CALL(cudaFreeAsync(this->d_block_totals, stream));
-        GPULITE_CUDART_CALL(cudaFreeAsync(this->d_block_offsets, stream));
-        GPULITE_CUDART_CALL(cudaFreeAsync(this->d_block_totals2, stream));
-        this->d_counts = nullptr;
-        this->d_offsets = nullptr;
-        this->d_block_totals = nullptr;
-        this->d_block_offsets = nullptr;
-        this->d_block_totals2 = nullptr;
-        this->points_capacity = 0;
-
-        // Same two-level scan as the cell list, see `device_exclusive_scan`
-        size_t n_blocks = (n_points + VESIN_SCAN_ELEMENTS_PER_BLOCK - 1) / VESIN_SCAN_ELEMENTS_PER_BLOCK;
-        size_t n_blocks_2 = (n_blocks + VESIN_SCAN_ELEMENTS_PER_BLOCK - 1) / VESIN_SCAN_ELEMENTS_PER_BLOCK;
-
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_counts, sizeof(int32_t) * n_points, stream));
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_offsets, sizeof(int32_t) * n_points, stream));
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_block_totals, sizeof(int32_t) * n_blocks, stream));
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_block_offsets, sizeof(int32_t) * n_blocks, stream));
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_block_totals2, sizeof(int32_t) * n_blocks_2, stream));
-
-        this->points_capacity = n_points;
-    }
 }
 
 // Reorder the output pair list (and any optional aligned outputs) so that pairs
@@ -174,12 +119,16 @@ void vesin::cuda::sort_pairs(
     auto& sort = extras->sort_buffers;
     sort.allocate(
         neighbors.length,
-        n_points,
         options.return_shifts,
         options.return_distances,
         options.return_vectors,
         extras->stream
     );
+
+    // Counting sort over the first index of each pair: how many pairs each
+    // point owns, and where the pairs of each point start in the output.
+    auto& counts = extras->pair_counts;
+    counts.allocate(n_points, extras->stream);
 
     auto* copy_and_count_kernel = VESIN_SORT_PAIRS_KERNEL(factory, sort_pairs_copy_and_count);
     auto* scatter_kernel = VESIN_SORT_PAIRS_KERNEL(factory, sort_pairs_scatter);
@@ -192,7 +141,7 @@ void vesin::cuda::sort_pairs(
 
     // The pass below accumulates into `d_counts` with atomics, so it has to
     // start from zero on every call.
-    GPULITE_CUDART_CALL(cudaMemsetAsync(sort.d_counts, 0, sizeof(int32_t) * n_points, extras->stream));
+    GPULITE_CUDART_CALL(cudaMemsetAsync(counts.d_counts, 0, sizeof(int32_t) * n_points, extras->stream));
 
     copy_and_count_kernel->launch(
         config,
@@ -204,23 +153,14 @@ void vesin::cuda::sort_pairs(
         sort.d_shifts_tmp,
         sort.d_distances_tmp,
         sort.d_vectors_tmp,
-        sort.d_counts,
+        counts.d_counts,
         neighbors.length,
         options.return_shifts,
         options.return_distances,
         options.return_vectors
     );
 
-    vesin::cuda::device_exclusive_scan(
-        factory,
-        extras->stream,
-        sort.d_counts,
-        sort.d_offsets,
-        sort.d_block_totals,
-        sort.d_block_offsets,
-        sort.d_block_totals2,
-        n_points
-    );
+    counts.scan(factory, extras->stream, n_points, counts.d_offsets);
 
     scatter_kernel->launch(
         config,
@@ -232,7 +172,7 @@ void vesin::cuda::sort_pairs(
         neighbors.shifts,
         neighbors.distances,
         neighbors.vectors,
-        sort.d_offsets,
+        counts.d_offsets,
         neighbors.length,
         options.return_shifts,
         options.return_distances,

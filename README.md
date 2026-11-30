@@ -3,7 +3,7 @@
 [![Documentation](https://img.shields.io/badge/docs-latest-brightgreen.svg)](http://luthaf.fr/vesin/)
 ![Tests](https://img.shields.io/github/check-runs/Luthaf/vesin/main?logo=github&label=tests)
 
-| English 🇺🇸⁠/⁠🇬🇧 | Occitan <img src="./docs/src/static/images/Occitan.png" width=18> | Arpitan <img src="./docs/src/static/images/Arpitan.png" width=18> | French 🇫🇷 | Gallo‑Italic <img src="./docs/src/static/images/Lombardy.png" width=18> | Catalan <img src="./docs/src/static/images/Catalan.png" width=18> | Spanish 🇪🇸 | Italian 🇮🇹 |
+| English 🇺🇸⁠/⁠🇬🇧 | Occitan <img src="https://raw.githubusercontent.com/Luthaf/vesin/main/docs/src/static/images/Occitan.png" width=18> | Arpitan <img src="https://raw.githubusercontent.com/Luthaf/vesin/main/docs/src/static/images/Arpitan.png" width=18> | French 🇫🇷 | Gallo‑Italic <img src="https://raw.githubusercontent.com/Luthaf/vesin/main/docs/src/static/images/Lombardy.png" width=18> | Catalan <img src="https://raw.githubusercontent.com/Luthaf/vesin/main/docs/src/static/images/Catalan.png" width=18> | Spanish 🇪🇸 | Italian 🇮🇹 |
 |------------------|----------|-----------|----------|--------------|---------|------------|------------|
 | neighbo(u)r      | vesin    | vesin     | voisin   | visin        | veí     | vecino     | vicino     |
 
@@ -67,11 +67,11 @@ not run the calculation after or before the cross (for example, NNPOps requires
 the cell to be twice the cutoff in size, and can't run with large cutoffs and
 small cells).
 
-![Benchmarks](./docs/src/benchmark.png)
+![Benchmarks](https://raw.githubusercontent.com/Luthaf/vesin/main/docs/src/benchmark.png)
 
 ## License
 
-Vesin is is distributed under the [3 clauses BSD license](LICENSE). By
+Vesin is is distributed under the [3 clauses BSD license](https://github.com/Luthaf/vesin/blob/main/LICENSE). By
 contributing to this code, you agree to distribute your contributions under the
 same license.
 

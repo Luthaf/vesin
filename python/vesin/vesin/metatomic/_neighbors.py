@@ -19,7 +19,7 @@ except ImportError:
             full_list: bool,
             sorted: bool = False,
             algorithm: str = "auto",
-            skin: float = 0.0,
+            skin: float = 0.5,
             n_threads: int = 0,
         ):
             raise ValueError("torchscript=True requires `vesin-torch` as a dependency")
@@ -52,7 +52,7 @@ class NeighborList:
         check_consistency: bool = False,
         sorted: bool = False,
         algorithm: str = "auto",
-        skin: float = -1.0,
+        skin: float = 0.5,
         n_threads: int = 0,
     ):
         """
@@ -66,10 +66,8 @@ class NeighborList:
         :param sorted: Ignored, the output is always sorted by ``i``.
         :param algorithm: algorithm to use when computing the neighbor list. One of
             ``"auto"``, ``"brute_force"``, or ``"cell_list"``.
-        :param skin: the skin to use for the Verlet list in the NL calculation. A
-            negative value (the default) sets the skin to an unspecified fraction of the
-            cutoff that is optimal for the current implementation. Zero disables
-            caching.
+        :param skin: the skin to use for the Verlet list in the NL calculation. Zero
+            disables caching.
         :param n_threads: number of CPU threads to use. Must be 0 or a positive integer.
             If set to 0, Vesin uses ``OMP_NUM_THREADS`` when set to a positive integer,
             and otherwise the number of available CPU cores.

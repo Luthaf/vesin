@@ -18,7 +18,7 @@ def neighbor_lists_for_model(
     model_length_unit: Optional[str] = None,
     torchscript: bool = False,
     check_consistency: bool = False,
-    skin: float = 2.0,
+    skin: float = 0.5,
 ) -> List[NeighborList]:
     """
     Get a list of calculators, corresponding to the neighbor lists requested by the
@@ -92,7 +92,7 @@ def compute_requested_neighbors(
     model: Union[AtomisticModel, ModelInterface],
     model_length_unit: Optional[str] = None,
     check_consistency: bool = False,
-    skin: float = 2.0,
+    skin: float = 0.5,
 ):
     """
     Compute all neighbors lists requested by the ``model`` through
@@ -195,7 +195,7 @@ def compute_requested_neighbors_from_options(
     options: List[NeighborListOptions],
     system_length_unit: str,
     check_consistency: bool,
-    skin: float = 2.0,
+    skin: float = 0.5,
 ) -> None:
     """
     Compute all neighbors lists requested by the ``options``, and store them inside all

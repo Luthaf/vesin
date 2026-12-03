@@ -81,8 +81,8 @@ extern "C" int32_t vesin_neighbors(
         return VESIN_FAILURE;
     }
 
-    if (!std::isfinite(options.skin)) {
-        *error_message = "skin must be a finite number";
+    if (!std::isfinite(options.skin) || options.skin < 0.0) {
+        *error_message = "skin must be a finite, non-negative number";
         return VESIN_FAILURE;
     }
 
@@ -121,17 +121,6 @@ extern "C" int32_t vesin_neighbors(
 
     try {
         options.n_threads = static_cast<int32_t>(resolve_n_threads(options.n_threads));
-
-        if (options.skin < 0.0) {
-            if (device.type == VesinCPU) {
-                // verlet filtering is a lot slower on CPU, so we use a smaller
-                // skin. This might require more frequent neighbor list updates,
-                // but the overall performance should be better.
-                options.skin = 0.1 * options.cutoff;
-            } else {
-                options.skin = 0.25 * options.cutoff;
-            }
-        }
 
         if (device.type == VesinCPU) {
             auto matrix = vesin::cpu::Matrix{{{

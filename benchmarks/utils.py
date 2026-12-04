@@ -8,26 +8,23 @@ from .code import get_implementation
 def benchmark(neighbor_list, atoms, cutoff, full_list):
     nl = neighbor_list(atoms, cutoff, full_list)
 
-    # the first run will contain any JIT compilation timing,
+    # the first couple of runs will contain any JIT compilation timing,
     # and is excluded from the warmup.
-    n_pairs = int(nl.run())
+    for _ in range(3):
+        n_pairs = int(nl.run())
 
     # measure the time taken by a couple of warming up iterations
-    # to decide how long to run the benchmark for
+    # to decide how long to run the benchmark for. We spend at least 100ms warming up.
+    n_warm = 0
     start = time.time()
-    nl.run()
-    end = time.time()
-    warmup = end - start
-
-    if warmup < 0.01:
-        # do a couple more runs if warmup took less than 10ms
-        n_warm = 10
-        start = time.time()
-        for _ in range(n_warm):
-            nl.run()
+    while True:
+        nl.run()
+        n_warm += 1
         end = time.time()
+        if end - start > 0.1:
+            break
 
-        warmup = (end - start) / n_warm
+    warmup = (end - start) / n_warm
 
     # dynamically pick the number of iterations to keep timing below 1s per test, while
     # also ensuring at least 3 repetitions

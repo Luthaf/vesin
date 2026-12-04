@@ -451,7 +451,7 @@ void vesin::cuda::cell_list_neighbors(
         n_pairs = n_points * options.padded_to;
     } else {
         auto& counts = extras->pair_counts;
-        n_pairs = vesin::cuda::pairs_offsets(factory, extras->stream, counts, extras->pinned, n_points, counts.d_offsets);
+        n_pairs = vesin::cuda::pairs_offsets(factory, extras, counts, n_points, counts.d_offsets);
     }
 
     // Allocate the output buffers. We ask for a little more than the number of
@@ -544,7 +544,7 @@ bool vesin::cuda::cell_list_candidates(
 
     candidates.allocate_points(n_points, extras->stream);
     auto n_candidates = vesin::cuda::pairs_offsets(
-        factory, extras->stream, extras->pair_counts, extras->pinned, n_points, candidates.d_offsets
+        factory, extras, extras->pair_counts, n_points, candidates.d_offsets
     );
 
     const auto* bounds = extras->pinned->shift_bounds;

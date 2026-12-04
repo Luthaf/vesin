@@ -191,10 +191,33 @@ static void allocate_scratch_buffers(CudaNeighborListExtras* extras) {
     }
 
     if (extras->pinned == nullptr) {
+        // Kernels write small results (number of pairs, rebuild flag, ...)
+        // directly to the pinned memory, which is faster than copying them from
+        // device memory. This requires unified addressing, and mapped host
+        // memory, which should be available in all 64-bit processes, on all the
+        // GPUs supported by CUDA 11 and later.
+        int32_t device_id = 0;
+        GPULITE_CUDART_CALL(cudaGetDevice(&device_id));
+
+        int32_t unified_addressing = 0;
+        GPULITE_CUDART_CALL(cudaDeviceGetAttribute(
+            &unified_addressing, cudaDevAttrUnifiedAddressing, device_id
+        ));
+        int32_t can_map_host_memory = 0;
+        GPULITE_CUDART_CALL(cudaDeviceGetAttribute(
+            &can_map_host_memory, cudaDevAttrCanMapHostMemory, device_id
+        ));
+        if (unified_addressing == 0 || can_map_host_memory == 0) {
+            throw std::runtime_error(
+                "CUDA device " + std::to_string(device_id) + " does not support "
+                "unified addressing and mapped host memory, which vesin requires"
+            );
+        }
+
         GPULITE_CUDART_CALL(cudaHostAlloc(
             (void**)&extras->pinned,
             sizeof(PinnedReadback),
-            cudaHostAllocDefault
+            cudaHostAllocMapped
         ));
     }
 

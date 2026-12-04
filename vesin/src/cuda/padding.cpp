@@ -37,6 +37,13 @@ void vesin::cuda::reset_padding_overflow(VesinNeighborList& neighbors) {
 
 void vesin::cuda::check_padding_overflow(VesinNeighborList& neighbors, size_t n_points, VesinOptions options) {
     auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
+    vesin::cuda::start_padding_overflow_check(neighbors);
+    GPULITE_CUDART_CALL(cudaStreamSynchronize(extras->stream));
+    vesin::cuda::finish_padding_overflow_check(neighbors, n_points, options);
+}
+
+void vesin::cuda::start_padding_overflow_check(VesinNeighborList& neighbors) {
+    auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
 
     GPULITE_CUDART_CALL(cudaMemcpyAsync(
         &extras->pinned->padding_overflow, extras->d_padding_overflow,
@@ -46,7 +53,10 @@ void vesin::cuda::check_padding_overflow(VesinNeighborList& neighbors, size_t n_
         &extras->pinned->padding_max_neighbors, extras->d_padding_max_neighbors,
         sizeof(int32_t), cudaMemcpyDeviceToHost, extras->stream
     ));
-    GPULITE_CUDART_CALL(cudaStreamSynchronize(extras->stream));
+}
+
+void vesin::cuda::finish_padding_overflow_check(VesinNeighborList& neighbors, size_t n_points, VesinOptions options) {
+    auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
 
     auto point = extras->pinned->padding_overflow;
     if (point != std::numeric_limits<int32_t>::max()) {

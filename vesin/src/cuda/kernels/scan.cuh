@@ -21,18 +21,22 @@
 // implemented as a separate kernel.
 
 /// Phase 1: each block does a local exclusive scan of its chunk and stores
-/// the block total.
+/// the block total. When launched with a single block, this also writes the
+/// sum of all the elements to `total` if it is not `nullptr`.
 __global__ void exclusive_scan_phase_1(
     const int32* d_in,
     int32* d_out,
     int32* d_block_totals,
-    size_t n
+    size_t n,
+    int32* total
 );
 
-/// Phase 2: single-block exclusive scan of the block totals array.
+/// Phase 2: single-block exclusive scan of the block totals array. This also
+/// writes the sum of all the block totals to `total` if it is not `nullptr`.
 __global__ void exclusive_scan_phase_2(
     int32* d_block_totals,
-    size_t n_blocks
+    size_t n_blocks,
+    int32* total
 );
 
 

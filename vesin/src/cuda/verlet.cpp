@@ -1,8 +1,6 @@
 #include <cassert>
-#include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <iostream>
 
 #include <algorithm>
@@ -33,33 +31,6 @@ static const char* CUDA_VERLET_CODE = reinterpret_cast<const char*>(CUDA_VERLET_
 /// kernels/verlet.cu source
 #define VESIN_VERLET_KERNEL(factory, name) \
     factory.create<decltype(name)>(#name, CUDA_VERLET_CODE, "verlet.cu", {"-std=c++17", "-default-device"})
-
-static double corner_point_displacements(
-    const double h_box[9],
-    const double h_ref_box[9]
-) {
-    double delta1 = 0.0;
-    double delta2 = 0.0;
-    for (size_t i = 0; i < 8; i++) {
-        const double b0 = ((i & 1) != 0) ? 1.0 : 0.0;
-        const double b1 = ((i & 2) != 0) ? 1.0 : 0.0;
-        const double b2 = ((i & 4) != 0) ? 1.0 : 0.0;
-        double delta = 0.0;
-        for (size_t j = 0; j < 3; j++) {
-            double c = h_box[j] * b0 + h_box[j + 3] * b1 + h_box[j + 6] * b2;
-            double c_ref = h_ref_box[j] * b0 + h_ref_box[j + 3] * b1 + h_ref_box[j + 6] * b2;
-            double del = c - c_ref;
-            delta += del * del;
-        }
-        if (delta > delta1) {
-            delta2 = delta1;
-            delta1 = delta;
-        } else if (delta > delta2) {
-            delta2 = delta;
-        }
-    }
-    return std::sqrt(delta1) + std::sqrt(delta2);
-}
 
 /// Number of threads working on each point when filtering the candidates,
 /// see `VESIN_VERLET_FILTER_BLOCK`. More threads per point give more
@@ -165,7 +136,8 @@ VerletCache::~VerletCache() {
     // `vesin::cuda::free_neighbors`
     try {
         GPULITE_CUDART_CALL(cudaFree(this->d_ref_points_));
-        GPULITE_CUDART_CALL(cudaFree(this->d_rebuild_flag_));
+        GPULITE_CUDART_CALL(cudaFree(this->d_ref_box_));
+        GPULITE_CUDART_CALL(cudaFree(this->d_ref_periodic_));
     } catch (const std::runtime_error& e) {
         std::cerr << "Error freeing VerletCache buffers: " << e.what() << std::endl;
     }
@@ -180,7 +152,8 @@ VerletCache& VerletCache::operator=(VerletCache&& other) noexcept {
     if (this != &other) {
         try {
             GPULITE_CUDART_CALL(cudaFree(this->d_ref_points_));
-            GPULITE_CUDART_CALL(cudaFree(this->d_rebuild_flag_));
+            GPULITE_CUDART_CALL(cudaFree(this->d_ref_box_));
+            GPULITE_CUDART_CALL(cudaFree(this->d_ref_periodic_));
         } catch (const std::runtime_error& e) {
             std::cerr << "Error freeing VerletCache buffers: " << e.what() << std::endl;
         }
@@ -194,11 +167,11 @@ VerletCache& VerletCache::operator=(VerletCache&& other) noexcept {
         this->n_ref_points_ = other.n_ref_points_;
         other.n_ref_points_ = 0;
 
-        std::memcpy(this->ref_box_, other.ref_box_, sizeof(double) * 9);
-        std::memset(other.ref_box_, 0, sizeof(double) * 9);
+        this->d_ref_box_ = other.d_ref_box_;
+        other.d_ref_box_ = nullptr;
 
-        std::memcpy(this->ref_periodic_, other.ref_periodic_, sizeof(bool) * 3);
-        std::memset(other.ref_periodic_, 0, sizeof(bool) * 3);
+        this->d_ref_periodic_ = other.d_ref_periodic_;
+        other.d_ref_periodic_ = nullptr;
 
         this->options_ = other.options_;
         other.options_ = VesinOptions();
@@ -207,15 +180,12 @@ VerletCache& VerletCache::operator=(VerletCache&& other) noexcept {
         other.has_cache_ = false;
 
         this->candidates_ = std::move(other.candidates_);
-
-        this->d_rebuild_flag_ = other.d_rebuild_flag_;
-        other.d_rebuild_flag_ = nullptr;
     }
     return *this;
 }
 
 void VerletCache::free_buffers(cudaStream_t stream) {
-    if (this->d_ref_points_ == nullptr && this->d_rebuild_flag_ == nullptr &&
+    if (this->d_ref_points_ == nullptr && this->d_ref_box_ == nullptr &&
         this->candidates_.points_capacity == 0 && this->candidates_.capacity == 0) {
         // nothing to free, this is called on every calculation without skin
         return;
@@ -223,10 +193,12 @@ void VerletCache::free_buffers(cudaStream_t stream) {
 
     this->candidates_.free(stream);
     GPULITE_CUDART_CALL(cudaFreeAsync(this->d_ref_points_, stream));
-    GPULITE_CUDART_CALL(cudaFreeAsync(this->d_rebuild_flag_, stream));
+    GPULITE_CUDART_CALL(cudaFreeAsync(this->d_ref_box_, stream));
+    GPULITE_CUDART_CALL(cudaFreeAsync(this->d_ref_periodic_, stream));
 
     this->d_ref_points_ = nullptr;
-    this->d_rebuild_flag_ = nullptr;
+    this->d_ref_box_ = nullptr;
+    this->d_ref_periodic_ = nullptr;
     this->ref_points_capacity_ = 0;
     this->n_ref_points_ = 0;
     this->options_ = VesinOptions();
@@ -240,26 +212,6 @@ bool VerletCache::options_changed(VesinOptions options) const {
            this->options_.algorithm != options.algorithm;
 }
 
-bool VerletCache::box_size_changed(const double h_box[9]) const {
-    for (size_t i = 0; i < 9; i++) {
-        if (std::abs(this->ref_box_[i] - h_box[i]) > 1e-12) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool VerletCache::box_periodic_changed(const bool h_periodic[3]) const {
-    for (size_t i = 0; i < 3; i++) {
-        if (this->ref_periodic_[i] != h_periodic[i]) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 void VerletCache::allocate_ref_buffers(size_t n_points, cudaStream_t stream) {
     if (this->ref_points_capacity_ < n_points) {
         GPULITE_CUDART_CALL(cudaFreeAsync(this->d_ref_points_, stream));
@@ -267,84 +219,13 @@ void VerletCache::allocate_ref_buffers(size_t n_points, cudaStream_t stream) {
         this->ref_points_capacity_ = n_points;
     }
 
-    if (this->d_rebuild_flag_ == nullptr) {
-        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_rebuild_flag_, sizeof(int32_t), stream));
-    }
-}
-
-bool VerletCache::needs_rebuild(
-    const double (*d_points)[3],
-    size_t n_points,
-    const double d_box[3][3],
-    const bool d_periodic[3],
-    VesinOptions options,
-    VesinNeighborList& neighbors
-) {
-    auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
-    auto* pinned = extras->pinned;
-
-    GPULITE_CUDART_CALL(cudaMemcpyAsync(
-        pinned->box, d_box, sizeof(double) * 9, cudaMemcpyDeviceToHost, extras->stream
-    ));
-    GPULITE_CUDART_CALL(cudaMemcpyAsync(
-        pinned->periodic, d_periodic, sizeof(bool) * 3, cudaMemcpyDeviceToHost, extras->stream
-    ));
-    GPULITE_CUDART_CALL(cudaStreamSynchronize(extras->stream));
-
-    const double* h_box = pinned->box;
-    const bool* h_periodic = pinned->periodic;
-
-    if (!this->has_cache_ || this->n_ref_points_ != n_points || this->box_periodic_changed(h_periodic)) {
-        return true;
+    if (this->d_ref_box_ == nullptr) {
+        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_ref_box_, sizeof(double) * 9, stream));
     }
 
-    // When the box changed (e.g. NPT), part of the skin budget is eaten by the
-    // affine box deformation. Shrink the per-point displacement threshold by
-    // half the corner displacement, and force a rebuild when the box moved too
-    // much. The corner displacement uses the full box matrix: non-periodic
-    // directions carry no shift, so including them only over-estimates the
-    // bound (more rebuilds, never fewer), keeping any mix of periodicity correct.
-    double corner_displacement = 0.0;
-    if (this->box_size_changed(h_box)) {
-        corner_displacement = corner_point_displacements(h_box, this->ref_box_);
-        if (corner_displacement >= options.skin) {
-            return true;
-        }
+    if (this->d_ref_periodic_ == nullptr) {
+        GPULITE_CUDART_CALL(cudaMallocAsync((void**)&this->d_ref_periodic_, sizeof(bool) * 3, stream));
     }
-
-    auto& factory = gpulite::KernelFactory::instance(neighbors.device.device_id);
-
-    GPULITE_CUDART_CALL(cudaMemsetAsync(this->d_rebuild_flag_, 0, sizeof(int32_t), extras->stream));
-
-    auto* kernel = VESIN_VERLET_KERNEL(factory, check_verlet_displacements);
-
-    size_t threads = 256;
-    size_t blocks = (n_points + threads - 1) / threads;
-
-    auto config = gpulite::LaunchConfig();
-    config.stream = extras->stream;
-    config.gridDim = dim3(std::max(blocks, static_cast<size_t>(1)));
-    config.blockDim = dim3(threads);
-
-    double half_threshold = (options.skin - corner_displacement) / 2.0;
-    double half_skin_sq = half_threshold * half_threshold;
-
-    kernel->launch(
-        config,
-        d_points,
-        this->d_ref_points_,
-        n_points,
-        half_skin_sq,
-        this->d_rebuild_flag_
-    );
-
-    GPULITE_CUDART_CALL(cudaMemcpyAsync(
-        &pinned->rebuild, this->d_rebuild_flag_,
-        sizeof(int32_t), cudaMemcpyDeviceToHost, extras->stream
-    ));
-    GPULITE_CUDART_CALL(cudaStreamSynchronize(extras->stream));
-
-    return pinned->rebuild != 0;
 }
 
 bool VerletCache::rebuild(
@@ -357,12 +238,6 @@ bool VerletCache::rebuild(
 ) {
     auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
     this->has_cache_ = false;
-
-    // set by `needs_rebuild()`
-    double h_box[9];
-    bool h_periodic[3];
-    std::memcpy(h_box, extras->pinned->box, sizeof(double) * 9);
-    std::memcpy(h_periodic, extras->pinned->periodic, sizeof(bool) * 3);
 
     auto build_options = VesinOptions();
     build_options.cutoff = options.cutoff + options.skin;
@@ -416,9 +291,13 @@ bool VerletCache::rebuild(
         cudaMemcpyDeviceToDevice,
         extras->stream
     ));
+    GPULITE_CUDART_CALL(cudaMemcpyAsync(
+        this->d_ref_box_, d_box, sizeof(double) * 9, cudaMemcpyDeviceToDevice, extras->stream
+    ));
+    GPULITE_CUDART_CALL(cudaMemcpyAsync(
+        this->d_ref_periodic_, d_periodic, sizeof(bool) * 3, cudaMemcpyDeviceToDevice, extras->stream
+    ));
 
-    std::memcpy(this->ref_box_, h_box, sizeof(double) * 9);
-    std::memcpy(this->ref_periodic_, h_periodic, sizeof(bool) * 3);
     this->n_ref_points_ = n_points;
     this->options_ = options;
     this->has_cache_ = true;
@@ -430,15 +309,48 @@ bool VerletCache::rebuild(
 // index. Each call filters candidates with the exact cutoff and the requested
 // shift/vector outputs, using a two-pass count-then-write structure similar to
 // `cell_list_neighbors`, which keeps the output sorted.
-void VerletCache::filter(
+bool VerletCache::filter(
     const double (*d_points)[3],
     size_t n_points,
     const double d_box[3][3],
+    const bool d_periodic[3],
     VesinOptions options,
-    VesinNeighborList& neighbors
+    VesinNeighborList& neighbors,
+    bool check_rebuild
 ) const {
     auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
     auto& factory = gpulite::KernelFactory::instance(neighbors.device.device_id);
+
+    // The counts below are only valid if the candidates still are, but they
+    // only read memory that is valid for the current points: the caller checks
+    // that the number of points did not change.
+    assert(this->has_cache_ && this->n_ref_points_ == n_points);
+
+    if (check_rebuild) {
+        // The kernel writes the flag directly to pinned memory, and only ever
+        // sets it to 1, so it has to start at 0. Nothing else on the device
+        // uses this field, so it can be reset from the host.
+        extras->pinned->rebuild = 0;
+
+        auto check_config = gpulite::LaunchConfig();
+        check_config.stream = extras->stream;
+        check_config.gridDim = dim3((n_points + VESIN_VERLET_CHECK_BLOCK - 1) / VESIN_VERLET_CHECK_BLOCK);
+        check_config.blockDim = dim3(VESIN_VERLET_CHECK_BLOCK);
+
+        auto* check_kernel = VESIN_VERLET_KERNEL(factory, check_verlet_rebuild);
+        check_kernel->launch(
+            check_config,
+            d_points,
+            this->d_ref_points_,
+            n_points,
+            reinterpret_cast<const double*>(d_box),
+            static_cast<const double*>(this->d_ref_box_),
+            d_periodic,
+            static_cast<const bool*>(this->d_ref_periodic_),
+            options.skin,
+            &extras->pinned->rebuild
+        );
+    }
 
     auto& counts = extras->pair_counts;
     counts.allocate(n_points, extras->stream);
@@ -477,17 +389,29 @@ void VerletCache::filter(
     );
 
     // ... get the write offset of each point ...
-    size_t n_pairs = 0;
     if (options.padded_to > 0) {
         // Each point gets exactly `padded_to` slots in the output, the ones not
         // used by actual neighbors are filled with padding when writing the
         // pairs.
-        vesin::cuda::check_padding_overflow(neighbors, n_points, options);
+        vesin::cuda::start_padding_overflow_check(neighbors);
+    } else {
+        vesin::cuda::start_pairs_offsets(
+            factory, extras, counts, n_points, counts.d_offsets
+        );
+    }
+
+    GPULITE_CUDART_CALL(cudaStreamSynchronize(extras->stream));
+
+    if (check_rebuild && extras->pinned->rebuild != 0) {
+        return false;
+    }
+
+    size_t n_pairs = 0;
+    if (options.padded_to > 0) {
+        vesin::cuda::finish_padding_overflow_check(neighbors, n_points, options);
         n_pairs = n_points * options.padded_to;
     } else {
-        n_pairs = vesin::cuda::pairs_offsets(
-            factory, extras->stream, counts, extras->pinned, n_points, counts.d_offsets
-        );
+        n_pairs = vesin::cuda::finish_pairs_offsets(extras);
     }
 
     // ... allocate the output buffers, with the same headroom as the cell list ...
@@ -519,6 +443,8 @@ void VerletCache::filter(
     );
 
     neighbors.length = n_pairs;
+
+    return true;
 }
 
 bool VerletCache::run(
@@ -534,12 +460,18 @@ bool VerletCache::run(
         this->free_buffers(extras->stream);
     }
 
-    if (this->needs_rebuild(d_points, n_points, d_box, d_periodic, options, neighbors)) {
-        if (!this->rebuild(d_points, n_points, d_box, d_periodic, options, neighbors)) {
-            return false;
+    if (this->has_cache_ && this->n_ref_points_ == n_points) {
+        if (this->filter(d_points, n_points, d_box, d_periodic, options, neighbors, /*check_rebuild=*/true)) {
+            return true;
         }
     }
 
-    this->filter(d_points, n_points, d_box, options, neighbors);
+    if (!this->rebuild(d_points, n_points, d_box, d_periodic, options, neighbors)) {
+        return false;
+    }
+
+    // The candidates were just built for these points, so there is no need to
+    // check if they are still valid
+    this->filter(d_points, n_points, d_box, d_periodic, options, neighbors, /*check_rebuild=*/false);
     return true;
 }

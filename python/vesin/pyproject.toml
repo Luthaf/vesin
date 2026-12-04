@@ -61,11 +61,15 @@ namespaces = false
 [tool.pytest.ini_options]
 filterwarnings = [
     "error",
+    # TorchScript deprecations
     "ignore:`torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`:",
     "ignore:`torch.jit.save` is deprecated. Please switch to `torch.export`:",
     "ignore:`torch.jit.load` is deprecated. Please switch to `torch.export`:",
+    "ignore: `torch.jit.interface` is deprecated. Please use `torch.compile` instead:",
+    # Warning when using torch's MPS backend on github actions
+    "ignore:Skipping device Apple Paravirtual device that does not support Metal 2.0:UserWarning",
     # from ASE
     "ignore:Setting the shape on a NumPy array has been deprecated in NumPy 2.5:DeprecationWarning",
-        # Python 3.15 warning
+    # Python 3.15 warning
     "ignore:This process .* is multi-threaded, use of fork\\(\\) may lead to deadlocks in the child:DeprecationWarning",
 ]

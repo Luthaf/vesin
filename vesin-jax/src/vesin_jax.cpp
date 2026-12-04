@@ -35,6 +35,8 @@ static_assert(sizeof(size_t) == sizeof(int64_t), "vesin-jax requires 64-bit size
 // the FFI handlers and the state lifecycle functions, which are the only
 // symbols used by jaxlib and the Python code.
 extern "C" {
+VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_create_state(XLA_FFI_CallFrame* call_frame);
+
 VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_compute_cpu(XLA_FFI_CallFrame* call_frame);
 VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_compute_dynamic_cpu(XLA_FFI_CallFrame* call_frame);
 VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_copy_out_cpu(XLA_FFI_CallFrame* call_frame);
@@ -85,6 +87,10 @@ private:
 /// then re-used across multiple devices.
 class VesinJaxState {
 public:
+    /// Type id used by XLA to identify this type when it is used as
+    /// `ffi::State`, set when registering the type with XLA
+    static ffi::TypeId id;
+
     VesinJaxState() = default;
 
     ~VesinJaxState() {
@@ -120,8 +126,22 @@ private:
     std::map<VesinDevice, DeviceNeighbors, VesinDeviceCompare> devices_;
 };
 
-/// Create a new state
-extern "C" VESIN_JAX_EXPORT VesinJaxState* vesin_jax_state_create() {
+ffi::TypeId VesinJaxState::id = {};
+
+/// Pointers to the type id and type info of `VesinJaxState`, used to register
+/// it as a FFI type with XLA (through `jax.ffi.register_ffi_type`)
+extern "C" VESIN_JAX_EXPORT ffi::TypeId* vesin_jax_state_type_id() {
+    return &VesinJaxState::id;
+}
+
+extern "C" VESIN_JAX_EXPORT const XLA_FFI_TypeInfo* vesin_jax_state_type_info() {
+    static const auto TYPE_INFO = ffi::MakeTypeInfo<VesinJaxState>();
+    return &TYPE_INFO;
+}
+
+/// Create a new state for `vesin_jax_compute_dynamic` and `vesin_jax_copy_out`,
+/// which must be freed with `vesin_jax_free_dynamic_state`
+extern "C" VESIN_JAX_EXPORT VesinJaxState* vesin_jax_create_dynamic_state() {
     try {
         return new VesinJaxState();
     } catch (...) {
@@ -129,13 +149,13 @@ extern "C" VESIN_JAX_EXPORT VesinJaxState* vesin_jax_state_create() {
     }
 }
 
-/// Free a state created with `vesin_jax_state_create`
-extern "C" VESIN_JAX_EXPORT void vesin_jax_state_free(VesinJaxState* state) {
+/// Free a state created with `vesin_jax_create_dynamic_state`
+extern "C" VESIN_JAX_EXPORT void vesin_jax_free_dynamic_state(VesinJaxState* state) {
     delete state;
 }
 
 /// Get the state from the corresponding attribute, which contains the address
-/// returned by `vesin_jax_state_create`
+/// returned by `vesin_jax_create_dynamic_state`
 static VesinJaxState* extract_state(int64_t state) {
     return reinterpret_cast<VesinJaxState*>(static_cast<uintptr_t>(state));
 }
@@ -503,7 +523,7 @@ static ffi::Error vesin_jax_compute_impl(
     ffi::Result<ffi::AnyBuffer> pairs,
     ffi::Result<ffi::BufferR2<ffi::S32>> shifts,
     ffi::Result<ffi::AnyBuffer> n_pairs,
-    int64_t state,
+    VesinJaxState* state,
     double cutoff,
     bool full,
     bool sorted,
@@ -534,7 +554,7 @@ static ffi::Error vesin_jax_compute_impl(
         return error;
     }
 
-    auto& data = extract_state(state)->get(device);
+    auto& data = state->get(device);
     auto lock = data.lock();
     auto& neighbors = data.neighbors;
 
@@ -726,7 +746,7 @@ static auto compute_binding(Binding binding) {
         .template Ret<ffi::AnyBuffer>()
         .template Ret<ffi::BufferR2<ffi::S32>>()
         .template Ret<ffi::AnyBuffer>()
-        .template Attr<int64_t>("state")
+        .template Ctx<ffi::State<VesinJaxState>>()
         .template Attr<double>("cutoff")
         .template Attr<bool>("full")
         .template Attr<bool>("sorted")
@@ -762,6 +782,24 @@ static auto copy_out_binding(Binding binding) {
         .template Ret<ffi::BufferR2<ffi::S32>>()
         .template Attr<int64_t>("state");
 }
+
+/// Create the state used by `vesin_jax_compute`. XLA calls this once for each
+/// instance of the custom call when instantiating an executable, and gives the
+/// same state to all executions of this executable.
+static ffi::ErrorOr<std::unique_ptr<VesinJaxState>> vesin_jax_create_state_impl() {
+    try {
+        auto state = std::make_unique<VesinJaxState>();
+        return state;
+    } catch (const std::exception& e) {
+        return ffi::Unexpected<ffi::Error>(ffi::Error::Internal(e.what()));
+    }
+}
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    vesin_jax_create_state,
+    vesin_jax_create_state_impl,
+    ffi::Ffi::BindInstantiate()
+);
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     vesin_jax_compute_cpu,

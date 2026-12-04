@@ -75,40 +75,38 @@ public:
 
 private:
     // reference values for points/box/periodic, used to create the cache and
-    // check its validity
+    // check its validity. These are only stored on the device, so checking if
+    // the cache is still valid does not need to copy anything to the host.
     size_t ref_points_capacity_ = 0; // allocated capacity for d_ref_points
     double* d_ref_points_ = nullptr; // [n_ref_points * 3]
     size_t n_ref_points_ = 0;
-    double ref_box_[9] = {0.0};
-    bool ref_periodic_[3] = {false, false, false};
+    double* d_ref_box_ = nullptr;     // [9]
+    bool* d_ref_periodic_ = nullptr;  // [3]
 
     VesinOptions options_;
     bool has_cache_ = false;
     /// Over-complete candidate list generated at `cutoff + skin`.
     VerletCandidatesCUDA candidates_;
-    // cached allocation for rebuild_flag
-    int32_t* d_rebuild_flag_ = nullptr;
 
     /// Did the options changed since the cache was built?
     bool options_changed(VesinOptions options) const;
-    /// Did the box size/shape change since the cache was built?
-    bool box_size_changed(const double h_box[9]) const;
-    /// Did the periodicity change since the cache was built?
-    bool box_periodic_changed(const bool h_periodic[3]) const;
-    /// Allocate the buffer for reference data
+    /// Allocate the buffers for reference data
     void allocate_ref_buffers(size_t n_points, cudaStream_t stream);
 
-    /// Check if the candidates have to be re-computed for these points and
-    /// box. This copies the box and periodicity to the pinned memory of
-    /// `neighbors`, where `rebuild()` uses them.
-    bool needs_rebuild(const double (*points)[3], size_t n_points, const double box[3][3], const bool periodic[3], VesinOptions options, VesinNeighborList& neighbors);
     /// Build the candidates at `cutoff + skin`. Returns `false` if the
     /// candidates can not be cached, in which case the neighbors have to be
     /// computed directly.
     bool rebuild(const double (*points)[3], size_t n_points, const double box[3][3], const bool periodic[3], VesinOptions options, VesinNeighborList& neighbors);
+
     /// Filter the cached candidates at the exact cutoff, writing the pairs to
     /// `neighbors`. The output is sorted by construction.
-    void filter(const double (*points)[3], size_t n_points, const double box[3][3], VesinOptions options, VesinNeighborList& neighbors) const;
+    ///
+    /// If `check_rebuild` is true, this also checks if the cached candidates
+    /// are still valid for these points, box and periodicity, and returns
+    /// `false` without writing anything to `neighbors` if they are not. The
+    /// check runs on the device together with the filter, so both only need a
+    /// single synchronization of the stream.
+    bool filter(const double (*points)[3], size_t n_points, const double box[3][3], const bool periodic[3], VesinOptions options, VesinNeighborList& neighbors, bool check_rebuild) const;
 };
 
 } // namespace vesin::cuda

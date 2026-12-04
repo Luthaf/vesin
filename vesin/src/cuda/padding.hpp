@@ -25,8 +25,18 @@ void reset_padding_overflow(VesinNeighborList& neighbors);
 
 /// Throw an error if any point had more than `padded_to` neighbors. This is
 /// an `OutputTooSmall` error with pre-allocated outputs. This synchronizes the
-/// stream.
+/// stream. This is the same as calling `start_padding_overflow_check`,
+/// synchronizing the stream, and calling `finish_padding_overflow_check`.
 void check_padding_overflow(VesinNeighborList& neighbors, size_t n_points, VesinOptions options);
+
+/// First half of `check_padding_overflow`: copy the device-side record of
+/// points with too many neighbors to pinned memory, without synchronizing.
+void start_padding_overflow_check(VesinNeighborList& neighbors);
+
+/// Second half of `check_padding_overflow`: throw an error if any point had
+/// more than `padded_to` neighbors, once the stream was synchronized after
+/// `start_padding_overflow_check`.
+void finish_padding_overflow_check(VesinNeighborList& neighbors, size_t n_points, VesinOptions options);
 
 } // namespace vesin::cuda
 

@@ -8,7 +8,7 @@
 
 namespace vesin::cuda {
 
-struct PinnedReadback;
+struct CudaNeighborListExtras;
 
 /// Counts on the device, and their exclusive prefix sum. This is used for the
 /// number of points in each cell of the cell list, and for the number of pairs
@@ -31,10 +31,12 @@ struct CountsPrefixSumCUDA {
 
     /// Exclusive prefix sum of the first `n` entries of `d_counts`, written to
     /// `d_output`. This is usually `d_offsets`, unless the result needs to
-    /// outlive these buffers.
+    /// outlive these buffers. If `total` is not `nullptr`, the sum of all the
+    /// entries is written there by the kernels (so it must be accessible from
+    /// the device).
     ///
     /// All the kernels are launched on `stream`, and this does not synchronize.
-    void scan(gpulite::KernelFactory& factory, cudaStream_t stream, size_t n, int32_t* d_output) const;
+    void scan(gpulite::KernelFactory& factory, cudaStream_t stream, size_t n, int32_t* d_output, int32_t* total = nullptr) const;
 
     CountsPrefixSumCUDA() = default;
     ~CountsPrefixSumCUDA();
@@ -51,15 +53,32 @@ struct CountsPrefixSumCUDA {
 /// writing its pairs in `d_offsets`. `d_offsets` is usually `counts.d_offsets`,
 /// unless the offsets need to outlive the calculation.
 ///
-/// This returns the total number of pairs, and synchronizes the stream.
+/// This returns the total number of pairs, and synchronizes `extras->stream`.
+/// This is the same as calling `start_pairs_offsets`, synchronizing the stream,
+/// and calling `finish_pairs_offsets`.
 size_t pairs_offsets(
     gpulite::KernelFactory& factory,
-    cudaStream_t stream,
+    CudaNeighborListExtras* extras,
     CountsPrefixSumCUDA& counts,
-    PinnedReadback* pinned,
     size_t n_points,
     int32_t* d_offsets
 );
+
+/// First half of `pairs_offsets`: launch the prefix sum on `extras->stream`,
+/// and send the total number of pairs to `extras->pinned`, without
+/// synchronizing the stream.
+void start_pairs_offsets(
+    gpulite::KernelFactory& factory,
+    CudaNeighborListExtras* extras,
+    CountsPrefixSumCUDA& counts,
+    size_t n_points,
+    int32_t* d_offsets
+);
+
+/// Second half of `pairs_offsets`: get the total number of pairs from
+/// `extras->pinned`, once the stream was synchronized after
+/// `start_pairs_offsets`.
+size_t finish_pairs_offsets(const CudaNeighborListExtras* extras);
 
 } // namespace vesin::cuda
 

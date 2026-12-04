@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <iostream>
 
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -98,7 +97,8 @@ void CountsPrefixSumCUDA::scan(
     gpulite::KernelFactory& factory,
     cudaStream_t stream,
     size_t n,
-    int32_t* d_output
+    int32_t* d_output,
+    int32_t* total
 ) const {
     assert(n <= this->capacity);
 
@@ -130,7 +130,7 @@ void CountsPrefixSumCUDA::scan(
     // but blocks don't know their offset relative to earlier blocks.
     // d_block_totals[i] = total count of elements in blocks 0..i.
     config.gridDim = dim3(n_scan_blocks);
-    scan_phase_1->launch(config, this->d_counts, d_output, this->d_block_totals, n);
+    scan_phase_1->launch(config, this->d_counts, d_output, this->d_block_totals, n, total);
 
     if (n_scan_blocks == 1) {
         // A single block covers the whole input, so the local scan phase 1 just
@@ -143,7 +143,7 @@ void CountsPrefixSumCUDA::scan(
 
     if (n_scan_blocks <= VESIN_SCAN_MAX_BLOCKS) {
         config.gridDim = dim3(1);
-        scan_phase_2->launch(config, this->d_block_totals, n_scan_blocks);
+        scan_phase_2->launch(config, this->d_block_totals, n_scan_blocks, total);
 
         config.gridDim = dim3(n_scan_blocks);
         scan_phase_3->launch(config, d_output, this->d_block_totals, n);
@@ -173,11 +173,12 @@ void CountsPrefixSumCUDA::scan(
 
         // Level 2 phase 1
         config.gridDim = dim3(n_scan_blocks_2);
-        scan_phase_1->launch(config, this->d_block_totals, this->d_block_offsets, this->d_block_totals2, n_scan_blocks);
+        int32_t* no_total = nullptr;
+        scan_phase_1->launch(config, this->d_block_totals, this->d_block_offsets, this->d_block_totals2, n_scan_blocks, no_total);
 
         // Level 2 phase 2
         config.gridDim = dim3(1);
-        scan_phase_2->launch(config, this->d_block_totals2, n_scan_blocks_2);
+        scan_phase_2->launch(config, this->d_block_totals2, n_scan_blocks_2, total);
 
         // Level 2 phase 3: add level-2 offsets to level-1 block offsets
         config.gridDim = dim3(n_scan_blocks_2);
@@ -189,31 +190,21 @@ void CountsPrefixSumCUDA::scan(
     }
 }
 
-size_t vesin::cuda::pairs_offsets(
+void vesin::cuda::start_pairs_offsets(
     gpulite::KernelFactory& factory,
-    cudaStream_t stream,
+    CudaNeighborListExtras* extras,
     CountsPrefixSumCUDA& counts,
-    PinnedReadback* pinned,
     size_t n_points,
     int32_t* d_offsets
 ) {
-    counts.scan(factory, stream, n_points, d_offsets);
+    // the scan writes the total directly to pinned memory
+    counts.scan(factory, extras->stream, n_points, d_offsets, &extras->pinned->n_pairs);
+}
 
-    GPULITE_CUDART_CALL(cudaMemcpyAsync(
-        &pinned->last_offset, &d_offsets[n_points - 1],
-        sizeof(int32_t), cudaMemcpyDeviceToHost, stream
-    ));
-    GPULITE_CUDART_CALL(cudaMemcpyAsync(
-        &pinned->last_count, &counts.d_counts[n_points - 1],
-        sizeof(int32_t), cudaMemcpyDeviceToHost, stream
-    ));
-    GPULITE_CUDART_CALL(cudaStreamSynchronize(stream));
-
-    int32_t h_last_offset = pinned->last_offset;
-    int32_t h_last_count = pinned->last_count;
-
-    auto total = static_cast<int64_t>(h_last_offset) + h_last_count;
-    if (h_last_offset < 0 || h_last_count < 0 || total > std::numeric_limits<int32_t>::max()) {
+size_t vesin::cuda::finish_pairs_offsets(const CudaNeighborListExtras* extras) {
+    // the scan uses 32-bit integers, so a negative total means it overflowed
+    auto total = extras->pinned->n_pairs;
+    if (total < 0) {
         throw std::runtime_error(
             "too many pairs for the CUDA neighbor list (the limit is 2^31); "
             "please open an issue on GitHub if you need more than that"
@@ -221,4 +212,16 @@ size_t vesin::cuda::pairs_offsets(
     }
 
     return static_cast<size_t>(total);
+}
+
+size_t vesin::cuda::pairs_offsets(
+    gpulite::KernelFactory& factory,
+    CudaNeighborListExtras* extras,
+    CountsPrefixSumCUDA& counts,
+    size_t n_points,
+    int32_t* d_offsets
+) {
+    start_pairs_offsets(factory, extras, counts, n_points, d_offsets);
+    GPULITE_CUDART_CALL(cudaStreamSynchronize(extras->stream));
+    return finish_pairs_offsets(extras);
 }

@@ -328,7 +328,7 @@ bool vesin::cuda::brute_force_candidates(
 
     candidates.allocate_points(n_points, extras->stream);
     auto n_candidates = vesin::cuda::pairs_offsets(
-        factory, extras->stream, counts, extras->pinned, n_points, candidates.d_offsets
+        factory, extras, counts, n_points, candidates.d_offsets
     );
 
     if (extras->pinned->overflow != 0) {

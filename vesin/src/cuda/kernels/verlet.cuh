@@ -52,13 +52,24 @@ inline void unpack_shift(uint32 packed, int32& x, int32& y, int32& z) {
 // `lanes` consecutive threads on each point, where `lanes` must divide 32.
 #define VESIN_VERLET_FILTER_BLOCK 256
 
-// Check if any point moved by more than the skin since the candidates were
-// created, setting `rebuild_flag` to 1 if this is the case
-__global__ void check_verlet_displacements(
+// Block size for `check_verlet_rebuild`
+#define VESIN_VERLET_CHECK_BLOCK 256
+
+// Check if the candidates have to be re-created, setting `rebuild_flag` to 1
+// if this is the case. This happens when the periodicity changed, or when any
+// point might have moved by more than half the skin relative to the other
+// points since the candidates were created, accounting for the deformation of
+// the box (`box` and `ref_box` are 3x3 matrices). This must be launched with
+// `VESIN_VERLET_CHECK_BLOCK` threads per block.
+__global__ void check_verlet_rebuild(
     const double (*points)[3],
     const double* ref_points,
     size_t n_points,
-    double half_skin_sq,
+    const double* box,
+    const double* ref_box,
+    const bool* periodic,
+    const bool* ref_periodic,
+    double skin,
     int32* rebuild_flag
 );
 

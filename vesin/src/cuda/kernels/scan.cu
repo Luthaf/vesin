@@ -17,7 +17,8 @@ __global__ void exclusive_scan_phase_1(
     const int32* __restrict__ d_in,
     int32* __restrict__ d_out,
     int32* __restrict__ d_block_totals,
-    size_t n
+    size_t n,
+    int32* total
 ) {
     __shared__ int32 scan_data[VESIN_SCAN_THREADS];
     auto tid = threadIdx.x;
@@ -58,13 +59,19 @@ __global__ void exclusive_scan_phase_1(
     // Last thread stores the block total
     if (tid == VESIN_SCAN_THREADS - 1) {
         d_block_totals[blockIdx.x] = scan_data[VESIN_SCAN_THREADS - 1];
+
+        // With a single block, this is also the total of the whole array
+        if (total != nullptr && gridDim.x == 1) {
+            *total = scan_data[VESIN_SCAN_THREADS - 1];
+        }
     }
 }
 
 
 __global__ void exclusive_scan_phase_2(
     int32* __restrict__ d_block_totals,
-    size_t n_blocks
+    size_t n_blocks,
+    int32* total
 ) {
     __shared__ int32 scan_data[VESIN_SCAN_THREADS];
     auto tid = threadIdx.x;
@@ -84,6 +91,10 @@ __global__ void exclusive_scan_phase_2(
     int32 exclusive = scan_data[tid] - ((tid < n_blocks) ? d_block_totals[tid] : 0);
     if (tid < n_blocks) {
         d_block_totals[tid] = exclusive;
+    }
+
+    if (total != nullptr && tid == VESIN_SCAN_THREADS - 1) {
+        *total = scan_data[tid];
     }
 }
 

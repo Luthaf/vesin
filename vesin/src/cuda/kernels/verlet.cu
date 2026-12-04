@@ -1,12 +1,84 @@
 #include "verlet.cuh"
 
-__global__ void check_verlet_displacements(
+// Sum of the two largest displacements of the corners of the box between
+// `ref_box` and `box`. Each point moves by at most this amount from the affine
+// deformation of the box, even after wrapping it back inside the box.
+__device__ inline double box_corners_displacement(const double* box, const double* ref_box) {
+    double delta1 = 0.0;
+    double delta2 = 0.0;
+    for (int32 corner = 0; corner < 8; corner++) {
+        const double b0 = ((corner & 1) != 0) ? 1.0 : 0.0;
+        const double b1 = ((corner & 2) != 0) ? 1.0 : 0.0;
+        const double b2 = ((corner & 4) != 0) ? 1.0 : 0.0;
+        double delta = 0.0;
+        for (int32 j = 0; j < 3; j++) {
+            double c = box[j] * b0 + box[j + 3] * b1 + box[j + 6] * b2;
+            double c_ref = ref_box[j] * b0 + ref_box[j + 3] * b1 + ref_box[j + 6] * b2;
+            double d = c - c_ref;
+            delta += d * d;
+        }
+        if (delta > delta1) {
+            delta2 = delta1;
+            delta1 = delta;
+        } else if (delta > delta2) {
+            delta2 = delta;
+        }
+    }
+    return sqrt(delta1) + sqrt(delta2);
+}
+
+__global__ void check_verlet_rebuild(
     const double (*__restrict__ points)[3],
     const double* __restrict__ ref_points,
     size_t n_points,
-    double half_skin_sq,
+    const double* __restrict__ box,
+    const double* __restrict__ ref_box,
+    const bool* __restrict__ periodic,
+    const bool* __restrict__ ref_periodic,
+    double skin,
     int32* rebuild_flag
 ) {
+    // The checks on the box are the same for all points, so only one thread
+    // per block does them.
+    __shared__ double max_displacement2;
+    __shared__ bool box_requires_rebuild;
+    if (threadIdx.x == 0) {
+        bool rebuild = false;
+        for (int32 k = 0; k < 3; k++) {
+            rebuild = rebuild || (periodic[k] != ref_periodic[k]);
+        }
+
+        // When the box changed (e.g. NPT), part of the skin budget is eaten by
+        // the affine box deformation. Shrink the per-point displacement
+        // threshold by half the corner displacement, and force a rebuild when
+        // the box moved too much. The corner displacement uses the full box
+        // matrix: non-periodic directions carry no shift, so including them
+        // only over-estimates the bound (more rebuilds, never fewer), keeping
+        // any mix of periodicity correct.
+        bool box_changed = false;
+        for (int32 k = 0; k < 9; k++) {
+            box_changed = box_changed || (fabs(box[k] - ref_box[k]) > 1e-12);
+        }
+
+        double corner_displacement = 0.0;
+        if (box_changed) {
+            corner_displacement = box_corners_displacement(box, ref_box);
+            rebuild = rebuild || (corner_displacement >= skin);
+        }
+
+        double max_displacement = (skin - corner_displacement) / 2.0;
+        max_displacement2 = max_displacement * max_displacement;
+        box_requires_rebuild = rebuild;
+    }
+    __syncthreads();
+
+    if (box_requires_rebuild) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            *rebuild_flag = 1;
+        }
+        return;
+    }
+
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
 
     bool moved = false;
@@ -14,13 +86,13 @@ __global__ void check_verlet_displacements(
         double dx = points[i][0] - ref_points[i * 3 + 0];
         double dy = points[i][1] - ref_points[i * 3 + 1];
         double dz = points[i][2] - ref_points[i * 3 + 2];
-        moved = dx * dx + dy * dy + dz * dz > half_skin_sq;
+        moved = dx * dx + dy * dy + dz * dz > max_displacement2;
     }
 
     // When all the points move, writing the flag from every thread is slow,
     // so only one thread per warp does it. All the threads write the same
     // value, so this does not need to be atomic.
-    if (__any_sync(0xffffffff, moved) && threadIdx.x % 32 == 0) {
+    if ((__any_sync(0xffffffff, static_cast<int32>(moved)) != 0) && threadIdx.x % 32 == 0) {
         *rebuild_flag = 1;
     }
 }

@@ -18,15 +18,14 @@ namespace vesin::cuda {
 /// Host-side staging for the small device-to-host transfers.
 ///
 /// This is pinned memory, which makes `cudaMemcpyAsync` actually asynchronous.
+/// It is also mapped in the address space of the device, so kernels can write
+/// directly to it with the same pointer as the host, avoiding separate copies.
 struct PinnedReadback {
-    double box[9];
-    bool periodic[3];
     bool all_periodic;
     size_t length;
     int32_t n_search[3];
     double points_volume;
-    int32_t last_offset;
-    int32_t last_count;
+    int32_t n_pairs;
     int32_t overflow;
     int32_t rebuild;
     int32_t padding_overflow;

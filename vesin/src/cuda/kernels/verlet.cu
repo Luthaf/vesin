@@ -97,30 +97,37 @@ __global__ void check_verlet_rebuild(
     }
 }
 
-// Which point this thread works on in the filter kernels, and its position in
-// the group of `lanes` consecutive threads working on this point.
+// Which part of the candidates this thread works on in the filter kernels: the
+// group of `lanes` consecutive threads `index` works on the segment `segment`
+// of the candidates of point `point`, and this thread is the `lane`-th thread
+// in the group.
 struct FilterGroup {
+    size_t index;
     size_t point;
+    int32 segment;
     int32 lane;
 };
 
-__device__ inline FilterGroup filter_group(int32 lanes) {
-    const auto points_per_block = static_cast<size_t>(VESIN_VERLET_FILTER_BLOCK / lanes);
+__device__ inline FilterGroup filter_group(int32 lanes, int32 segments) {
+    const auto groups_per_block = static_cast<size_t>(VESIN_VERLET_FILTER_BLOCK / lanes);
 
     FilterGroup group;
-    group.point = blockIdx.x * points_per_block + threadIdx.x / lanes;
+    group.index = blockIdx.x * groups_per_block + threadIdx.x / lanes;
+    group.point = group.index / static_cast<size_t>(segments);
+    group.segment = static_cast<int32>(group.index % static_cast<size_t>(segments));
     group.lane = static_cast<int32>(threadIdx.x) % lanes;
     return group;
 }
 
 // Call `callback(pass, j, packed_shift, vector, distance2)` for all the
-// candidates of point `i`, `pass` indicating whether the candidate is within
-// the cutoff. The `lanes` threads of the group check consecutive candidates
-// together, and all call `callback` the same number of times; the other
-// arguments are only meaningful if `pass` is true.
+// candidates in the segment of the group, `pass` indicating whether the
+// candidate is within the cutoff. The `lanes` threads of the group check
+// consecutive candidates together, and all call `callback` the same number of
+// times; the other arguments are only meaningful if `pass` is true.
 template <typename Callback>
 __device__ inline void foreach_candidate(
     int32 lanes,
+    int32 segments,
     const FilterGroup& group,
     const double (*__restrict__ points)[3],
     size_t n_points,
@@ -143,6 +150,18 @@ __device__ inline void foreach_candidate(
 
     int32 begin = candidate_offsets[i];
     int32 end = (i + 1 < n_points) ? candidate_offsets[i + 1] : n_candidates;
+    if (segments > 1) {
+        // Split the candidates of this point in `segments` consecutive parts,
+        // each containing a multiple of `lanes` candidates. The last segments
+        // might be empty.
+        int64 per_segment = (static_cast<int64>(end - begin) + segments - 1) / segments;
+        per_segment = (per_segment + lanes - 1) / lanes * lanes;
+
+        int64 segment_begin = begin + group.segment * per_segment;
+        int64 segment_end = segment_begin + per_segment;
+        begin = static_cast<int32>(segment_begin < end ? segment_begin : end);
+        end = static_cast<int32>(segment_end < end ? segment_end : end);
+    }
 
     // consecutive candidates often share the same shift, so we only compute
     // the cartesian shift vector when it changes
@@ -158,7 +177,15 @@ __device__ inline void foreach_candidate(
         double3 vector = make_double3(0.0, 0.0, 0.0);
         double distance2 = 0.0;
         if (k < end) {
+            // Start with the loads of the second point, which are the longest
+            // dependency chain here (index, then position), so the shift below
+            // is computed while waiting for them. This loop is limited by the
+            // latency of these loads, and the compiler does not always issue
+            // them early on its own.
+            j = candidate_second[k];
             packed = candidate_shifts[k];
+            const double3 position_j = positions[j];
+
             if (packed != last_packed) {
                 last_packed = packed;
                 int32 sx = 0;
@@ -172,8 +199,6 @@ __device__ inline void foreach_candidate(
                 );
             }
 
-            j = candidate_second[k];
-            const double3 position_j = positions[j];
             vector = make_double3(
                 (position_j.x - position_i.x) + shift.x,
                 (position_j.y - position_i.y) + shift.y,
@@ -189,6 +214,7 @@ __device__ inline void foreach_candidate(
 
 __global__ void count_verlet_pairs(
     int32 lanes,
+    int32 segments,
     const double (*__restrict__ points)[3],
     size_t n_points,
     const double box[3][3],
@@ -200,9 +226,10 @@ __global__ void count_verlet_pairs(
     int32 padded_to,
     int32* __restrict__ padding_overflow,
     int32* __restrict__ padding_max_neighbors,
+    int32* __restrict__ point_counts,
     int32* __restrict__ counts
 ) {
-    auto group = filter_group(lanes);
+    auto group = filter_group(lanes, segments);
     bool active = group.point < n_points;
 
     // Threads past the end of the system still take part in the reduction
@@ -211,6 +238,7 @@ __global__ void count_verlet_pairs(
     if (active) {
         foreach_candidate(
             lanes,
+            segments,
             group,
             points,
             n_points,
@@ -233,20 +261,32 @@ __global__ void count_verlet_pairs(
     }
 
     if (group.lane == 0 && active) {
-        auto point = static_cast<int32>(group.point);
-        counts[point] = count;
+        counts[group.index] = count;
 
-        // Record the first point with too many neighbors, so the error message
-        // does not depend on scheduling, and the largest number of neighbors
-        if (padded_to > 0 && count > padded_to) {
-            atomicMin(padding_overflow, point);
-            atomicMax(padding_max_neighbors, count);
+        if (padded_to > 0) {
+            // With multiple segments, the total number of neighbors of the
+            // point is only known by the last segment to add its count.
+            // Earlier segments see a partial total, which is smaller.
+            auto point = static_cast<int32>(group.point);
+            auto total = count;
+            if (segments > 1) {
+                total += atomicAdd(&point_counts[point], count);
+            }
+
+            // Record the first point with too many neighbors, so the error
+            // message does not depend on scheduling, and the largest number of
+            // neighbors
+            if (total > padded_to) {
+                atomicMin(padding_overflow, point);
+                atomicMax(padding_max_neighbors, total);
+            }
         }
     }
 }
 
 __global__ void fill_verlet_pairs(
     int32 lanes,
+    int32 segments,
     const double (*__restrict__ points)[3],
     size_t n_points,
     const double box[3][3],
@@ -265,7 +305,7 @@ __global__ void fill_verlet_pairs(
     double* distances,
     double (*vectors)[3]
 ) {
-    auto group = filter_group(lanes);
+    auto group = filter_group(lanes, segments);
     if (group.point >= n_points) {
         // all the threads of the group exit together
         return;
@@ -279,11 +319,22 @@ __global__ void fill_verlet_pairs(
         : (((1U << (lanes % 32)) - 1U) << (lane - group.lane));
     const uint32 lower_lanes_mask = (1U << lane) - 1U;
 
-    // The pairs of this point are written in the same order as the candidates,
-    // starting at `cursor`.
-    int32 cursor = (padded_to > 0) ? point * padded_to : write_offsets[point];
+    // The pairs of this segment are written in the same order as the
+    // candidates, starting at `cursor`.
+    int32 cursor = 0;
+    if (padded_to > 0) {
+        cursor = point * padded_to;
+        if (segments > 1) {
+            // offset of this segment inside the pairs of the point
+            cursor += write_offsets[group.index] - write_offsets[group.point * segments];
+        }
+    } else {
+        cursor = write_offsets[group.index];
+    }
+
     foreach_candidate(
         lanes,
+        segments,
         group,
         points,
         n_points,
@@ -315,7 +366,8 @@ __global__ void fill_verlet_pairs(
         }
     );
 
-    if (padded_to > 0) {
+    if (padded_to > 0 && group.segment == segments - 1) {
+        // the last segment fills the remaining slots of the point
         int32 end = (point + 1) * padded_to;
         for (int32 offset = cursor + group.lane; offset < end; offset += lanes) {
             pair_indices[offset][0] = static_cast<size_t>(point);

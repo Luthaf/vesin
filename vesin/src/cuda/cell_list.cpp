@@ -12,6 +12,7 @@
 #include "./neighbors.hpp"
 #include "./padding.hpp"
 #include "./scan.hpp"
+#include "./utils.hpp"
 #include "./verlet.hpp"
 
 #include "kernels/verlet.cuh"
@@ -411,14 +412,6 @@ static void count_pairs(
         extras->d_padding_max_neighbors,
         counts.d_counts
     );
-}
-
-static int32_t multiprocessor_count(int32_t device_id) {
-    int32_t n_multiprocessors = 0;
-    GPULITE_CUDART_CALL(cudaDeviceGetAttribute(
-        &n_multiprocessors, cudaDevAttrMultiProcessorCount, device_id
-    ));
-    return std::max(n_multiprocessors, 1);
 }
 
 void vesin::cuda::cell_list_neighbors(

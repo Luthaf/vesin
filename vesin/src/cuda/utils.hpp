@@ -41,6 +41,15 @@ private:
     int32_t previous_ = -1;
 };
 
+/// Get the number of streaming multiprocessors of the given device
+inline int32_t multiprocessor_count(int32_t device_id) {
+    int32_t n_multiprocessors = 0;
+    GPULITE_CUDART_CALL(cudaDeviceGetAttribute(
+        &n_multiprocessors, cudaDevAttrMultiProcessorCount, device_id
+    ));
+    return n_multiprocessors > 1 ? n_multiprocessors : 1;
+}
+
 } // namespace vesin::cuda
 
 #endif // VESIN_CUDA_UTILS_HPP

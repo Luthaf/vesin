@@ -1,3 +1,4 @@
+import threading
 from typing import Optional, Sequence, Tuple, Union
 
 import jax
@@ -113,13 +114,14 @@ class NeighborList:
         self._n_threads = int(n_threads)
 
         self._library = get_library()
-        self._state = self._library.vesin_jax_state_create()
-        if not self._state:
-            raise RuntimeError("failed to allocate vesin-jax state")
+        # state used when the number of pairs is not fixed, allocated on first use.
+        # Static calculations use an `ffi::State` created by XLA.
+        self._dynamic_state = None
+        self._dynamic_state_lock = threading.Lock()
 
     def __del__(self):
-        if hasattr(self, "_library") and hasattr(self, "_state"):
-            self._library.vesin_jax_state_free(self._state)
+        if getattr(self, "_dynamic_state", None) is not None:
+            self._library.vesin_jax_free_dynamic_state(self._dynamic_state)
 
     @property
     def cutoff(self) -> float:
@@ -233,7 +235,6 @@ class NeighborList:
         periodic_x, periodic_y, periodic_z = (bool(p) for p in periodic)
 
         options = (
-            self._state,
             periodic_x,
             periodic_y,
             periodic_z,
@@ -259,8 +260,17 @@ class NeighborList:
                 ffi_points, ffi_box, options, return_n_pairs=("n" in quantities)
             )
         else:
-            n_pairs = vesin_jax_compute_dynamic(ffi_points, ffi_box, options)
-            pairs, shifts = vesin_jax_copy_out(self._state, n_pairs)
+            with self._dynamic_state_lock:
+                if self._dynamic_state is None:
+                    state = self._library.vesin_jax_create_dynamic_state()
+                    if not state:
+                        raise RuntimeError("failed to allocate vesin-jax state")
+                    self._dynamic_state = state
+
+            n_pairs = vesin_jax_compute_dynamic(
+                ffi_points, ffi_box, self._dynamic_state, options
+            )
+            pairs, shifts = vesin_jax_copy_out(self._dynamic_state, n_pairs)
             n_pairs = n_pairs[0]
 
         pairs = jnp.asarray(pairs)

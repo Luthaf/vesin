@@ -86,19 +86,40 @@ class LibraryFinder(object):
 
 
 def _setup_functions(lib):
-    lib.vesin_jax_state_create.argtypes = []
-    lib.vesin_jax_state_create.restype = ctypes.c_void_p
+    lib.vesin_jax_create_dynamic_state.argtypes = []
+    lib.vesin_jax_create_dynamic_state.restype = ctypes.c_void_p
 
-    lib.vesin_jax_state_free.argtypes = [ctypes.c_void_p]
-    lib.vesin_jax_state_free.restype = None
+    lib.vesin_jax_free_dynamic_state.argtypes = [ctypes.c_void_p]
+    lib.vesin_jax_free_dynamic_state.restype = None
 
-    for name in _FFI_TARGETS:
-        for platform in ["cpu", "CUDA"]:
-            jax.ffi.register_ffi_target(
-                name,
-                jax.ffi.pycapsule(getattr(lib, f"{name}_{platform}")),
-                platform=platform,
-            )
+    lib.vesin_jax_state_type_id.argtypes = []
+    lib.vesin_jax_state_type_id.restype = ctypes.c_void_p
+
+    lib.vesin_jax_state_type_info.argtypes = []
+    lib.vesin_jax_state_type_info.restype = ctypes.c_void_p
+
+    for platform in ["cpu", "CUDA"]:
+        # the type of the `ffi::State` used by `vesin_jax_compute`
+        jax.ffi.register_ffi_type(
+            "vesin_jax_state",
+            {
+                "type_id": jax.ffi.pycapsule(lib.vesin_jax_state_type_id()),
+                "type_info": jax.ffi.pycapsule(lib.vesin_jax_state_type_info()),
+            },
+            platform=platform,
+        )
+
+        for name in _FFI_TARGETS:
+            execute = jax.ffi.pycapsule(getattr(lib, f"{name}_{platform}"))
+            if name == "vesin_jax_compute":
+                handler = {
+                    "instantiate": jax.ffi.pycapsule(lib.vesin_jax_create_state),
+                    "execute": execute,
+                }
+            else:
+                handler = execute
+
+            jax.ffi.register_ffi_target(name, handler, platform=platform)
 
 
 get_library = LibraryFinder()

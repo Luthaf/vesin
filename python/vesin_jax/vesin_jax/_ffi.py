@@ -15,7 +15,6 @@ def vesin_jax_compute(points, box, options, return_n_pairs):
     and ``int32`` otherwise.
     """
     (
-        state,
         periodic_x,
         periodic_y,
         periodic_z,
@@ -54,7 +53,6 @@ def vesin_jax_compute(points, box, options, return_n_pairs):
         jax.lax.stop_gradient(points),
         jax.lax.stop_gradient(box),
         jnp.array([periodic_x, periodic_y, periodic_z], dtype=jnp.bool_),
-        state=state,
         cutoff=cutoff,
         full=full,
         sorted=sorted,
@@ -70,13 +68,13 @@ def vesin_jax_compute(points, box, options, return_n_pairs):
 ########################################################################################
 
 
-def vesin_jax_compute_dynamic(points, box, options):
+def vesin_jax_compute_dynamic(points, box, state, options):
     """
     Run ``vesin_jax_compute_dynamic``, returning the number of pairs to copy as an array
-    on the same device as ``points``. ``options`` is a tuple of static parameters.
+    on the same device as ``points``. ``state`` is the address of the state created by
+    ``vesin_jax_create_dynamic_state``, and ``options`` is a tuple of static parameters.
     """
     (
-        state,
         periodic_x,
         periodic_y,
         periodic_z,

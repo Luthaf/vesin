@@ -48,8 +48,11 @@ inline void unpack_shift(uint32 packed, int32& x, int32& y, int32& z) {
     z = static_cast<int32>((packed >> (2 * VESIN_PACKED_SHIFT_BITS)) & mask) - VESIN_MAX_PACKED_SHIFT;
 }
 
-// Block size for the kernels filtering the candidates. These kernels put
-// `lanes` consecutive threads on each point, where `lanes` must divide 32.
+// Block size for the kernels filtering the candidates. These kernels split the
+// candidates of each point in `segments` consecutive parts, and put a group of
+// `lanes` consecutive threads on each segment, where `lanes` must divide 32.
+// Group `g` works on segment `g % segments` of point `g / segments`, so the
+// groups are in the same order as the candidates.
 #define VESIN_VERLET_FILTER_BLOCK 256
 
 // Block size for `check_verlet_rebuild`
@@ -73,10 +76,14 @@ __global__ void check_verlet_rebuild(
     int32* rebuild_flag
 );
 
-// First pass of the filter: count the candidates of each point within the
-// cutoff, storing them in `counts`.
+// First pass of the filter: count the candidates within the cutoff in each
+// segment, storing them in `counts[point * segments + segment]`.
+//
+// With `padded_to > 0` and multiple segments, `point_counts` must contain
+// zeros, and is used to accumulate the number of pairs of each point.
 __global__ void count_verlet_pairs(
     int32 lanes,
+    int32 segments,
     const double (*points)[3],
     size_t n_points,
     const double box[3][3],
@@ -88,14 +95,18 @@ __global__ void count_verlet_pairs(
     int32 padded_to,
     int32* padding_overflow,
     int32* padding_max_neighbors,
+    int32* point_counts,
     int32* counts
 );
 
 // Second pass of the filter: write the candidates within the cutoff to the
-// output arrays, starting at `write_offsets[i]` for point `i` (or at
-// `i * padded_to` with padding).
+// output arrays, starting at `write_offsets[point * segments + segment]` for
+// each segment (or at `point * padded_to` for the first segment of each point
+// with padding, `write_offsets` then giving the position of the other segments
+// relative to the first one).
 __global__ void fill_verlet_pairs(
     int32 lanes,
+    int32 segments,
     const double (*points)[3],
     size_t n_points,
     const double box[3][3],

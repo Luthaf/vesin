@@ -15,6 +15,7 @@
 #include "./padding.hpp"
 #include "./pick_algo.hpp"
 #include "./scan.hpp"
+#include "./utils.hpp"
 #include "./verlet.hpp"
 
 #include "kernels/bruteforce.cuh"
@@ -32,20 +33,47 @@ static const char* CUDA_VERLET_CODE = reinterpret_cast<const char*>(CUDA_VERLET_
 #define VESIN_VERLET_KERNEL(factory, name) \
     factory.create<decltype(name)>(#name, CUDA_VERLET_CODE, "verlet.cu", {"-std=c++17", "-default-device"})
 
-/// Number of threads working on each point when filtering the candidates,
-/// see `VESIN_VERLET_FILTER_BLOCK`. More threads per point give more
-/// parallelism and larger contiguous loads of the candidates, until most of
-/// them have nothing to do because the points have few candidates.
-static int32_t filter_lanes(size_t n_points, size_t n_candidates) {
+/// How the work is split between threads when filtering the candidates, see
+/// `VESIN_VERLET_FILTER_BLOCK`.
+struct FilterLayout {
+    /// Number of threads working together on each segment
+    int32_t lanes;
+    /// Number of segments in the candidates of each point
+    int32_t segments;
+
+    size_t groups_per_block() const {
+        return static_cast<size_t>(VESIN_VERLET_FILTER_BLOCK / this->lanes);
+    }
+};
+
+static FilterLayout filter_layout(size_t n_points, size_t n_candidates, int32_t n_multiprocessors) {
     auto candidates_per_point = static_cast<double>(n_candidates) / static_cast<double>(n_points);
 
+    // More threads per point give more parallelism and larger contiguous loads
+    // of the candidates, until most of them have nothing to do because the
+    // points have few candidates.
+    auto layout = FilterLayout{8, 1};
     if (candidates_per_point > 96) {
-        return 32;
+        layout.lanes = 32;
     } else if (candidates_per_point > 32) {
-        return 16;
-    } else {
-        return 8;
+        layout.lanes = 16;
     }
+
+    // With only one segment per point, small systems only use a small part of
+    // the GPU, and each thread loops over many candidates, which makes the
+    // filter take much longer than with one thread per candidate. Split the
+    // candidates of each point to get enough threads to fill the GPU, while
+    // still giving a couple of candidates to each thread.
+    constexpr double MIN_CANDIDATES_PER_THREAD = 2.0;
+    auto target_threads = static_cast<double>(n_multiprocessors) * 1024.0;
+    auto threads = static_cast<double>(n_points) * layout.lanes;
+    if (threads < target_threads) {
+        auto max_segments = std::ceil(candidates_per_point / (MIN_CANDIDATES_PER_THREAD * layout.lanes));
+        auto segments = std::min(std::ceil(target_threads / threads), max_segments);
+        layout.segments = static_cast<int32_t>(std::max(segments, 1.0));
+    }
+
+    return layout;
 }
 
 VerletCandidatesCUDA::~VerletCandidatesCUDA() {
@@ -320,6 +348,7 @@ bool VerletCache::filter(
 ) const {
     auto* extras = static_cast<CudaNeighborListExtras*>(neighbors.opaque);
     auto& factory = gpulite::KernelFactory::instance(neighbors.device.device_id);
+    auto n_multiprocessors = vesin::cuda::multiprocessor_count(neighbors.device.device_id);
 
     // The counts below are only valid if the candidates still are, but they
     // only read memory that is valid for the current points: the caller checks
@@ -352,28 +381,44 @@ bool VerletCache::filter(
         );
     }
 
-    auto& counts = extras->pair_counts;
-    counts.allocate(n_points, extras->stream);
+    auto layout = filter_layout(n_points, this->candidates_.length, n_multiprocessors);
+    auto n_groups = n_points * static_cast<size_t>(layout.segments);
 
-    auto lanes = filter_lanes(n_points, this->candidates_.length);
-    auto points_per_block = static_cast<size_t>(VESIN_VERLET_FILTER_BLOCK / lanes);
+    auto& counts = extras->pair_counts;
+    counts.allocate(n_groups, extras->stream);
 
     auto config = gpulite::LaunchConfig();
     config.stream = extras->stream;
-    config.gridDim = dim3((n_points + points_per_block - 1) / points_per_block);
+    config.gridDim = dim3((n_groups + layout.groups_per_block() - 1) / layout.groups_per_block());
     config.blockDim = dim3(VESIN_VERLET_FILTER_BLOCK);
 
     auto n_candidates = static_cast<int32_t>(this->candidates_.length);
 
-    // First count the pairs of each point ...
+    // First count the pairs of each segment ...
+    int32_t* d_point_counts = nullptr;
     if (options.padded_to > 0) {
         vesin::cuda::reset_padding_overflow(neighbors);
+        if (layout.segments > 1) {
+            // the kernel needs the total number of pairs of each point to
+            // check for overflow
+            if (extras->pairs_per_point_capacity < n_points) {
+                GPULITE_CUDART_CALL(cudaFreeAsync(extras->d_pairs_per_point, extras->stream));
+                extras->d_pairs_per_point = nullptr;
+                extras->pairs_per_point_capacity = 0;
+
+                GPULITE_CUDART_CALL(cudaMallocAsync((void**)&extras->d_pairs_per_point, sizeof(int32_t) * n_points, extras->stream));
+                extras->pairs_per_point_capacity = n_points;
+            }
+            d_point_counts = extras->d_pairs_per_point;
+            GPULITE_CUDART_CALL(cudaMemsetAsync(d_point_counts, 0, sizeof(int32_t) * n_points, extras->stream));
+        }
     }
 
     auto* count_kernel = VESIN_VERLET_KERNEL(factory, count_verlet_pairs);
     count_kernel->launch(
         config,
-        lanes,
+        layout.lanes,
+        layout.segments,
         d_points,
         n_points,
         d_box,
@@ -385,18 +430,23 @@ bool VerletCache::filter(
         static_cast<int32_t>(options.padded_to),
         extras->d_padding_overflow,
         extras->d_padding_max_neighbors,
+        d_point_counts,
         counts.d_counts
     );
 
-    // ... get the write offset of each point ...
+    // ... get the write offset of each segment ...
     if (options.padded_to > 0) {
         // Each point gets exactly `padded_to` slots in the output, the ones not
         // used by actual neighbors are filled with padding when writing the
-        // pairs.
+        // pairs. With multiple segments, we still need the offsets of the
+        // segments inside each point.
+        if (layout.segments > 1) {
+            counts.scan(factory, extras->stream, n_groups, counts.d_offsets);
+        }
         vesin::cuda::start_padding_overflow_check(neighbors);
     } else {
         vesin::cuda::start_pairs_offsets(
-            factory, extras, counts, n_points, counts.d_offsets
+            factory, extras, counts, n_groups, counts.d_offsets
         );
     }
 
@@ -422,7 +472,8 @@ bool VerletCache::filter(
     auto* fill_kernel = VESIN_VERLET_KERNEL(factory, fill_verlet_pairs);
     fill_kernel->launch(
         config,
-        lanes,
+        layout.lanes,
+        layout.segments,
         d_points,
         n_points,
         d_box,

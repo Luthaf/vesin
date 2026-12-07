@@ -34,6 +34,8 @@ class KUPSNeighborList(NeighborList):
         )
         from kups.core.result import as_result_function
         from kups.core.typing import ParticleId, SystemId
+        from kups.core.units import catalog as u
+        from kups.core.units import magnitudes
         from kups.core.utils.jax import dataclass
 
         super().__init__(atoms, cutoff, full_list, device)
@@ -66,12 +68,15 @@ class KUPSNeighborList(NeighborList):
             # kUPS still needs a bounding box for fully non-periodic systems
             origin = positions.min(axis=0)
             positions = positions - origin
-            frame = OrthogonalFrame(jnp.asarray(positions.max(axis=0) + 1.0)[None])
+            frame = OrthogonalFrame(
+                jnp.asarray(positions.max(axis=0) + 1.0)[None] * u.angstrom
+            )
+            positions = jnp.asarray(positions) * u.angstrom
         else:
             # TriclinicFrame only keeps the lower triangular part of the cell
             # matrix, so rotate the whole system to make the cell lower triangular
-            lower, rotate = to_lower_triangular(jnp.asarray(cell))
-            positions = rotate(jnp.asarray(positions))
+            lower, rotate = to_lower_triangular(jnp.asarray(cell) * u.angstrom)
+            positions = rotate(jnp.asarray(positions) * u.angstrom)
             frame = TriclinicFrame.from_matrix(lower[None])
 
         n_atoms = len(atoms)
@@ -80,7 +85,7 @@ class KUPSNeighborList(NeighborList):
         self.particles = Table(
             tuple(ParticleId(i) for i in range(n_atoms)),
             Points(
-                positions=jnp.asarray(positions),
+                positions=positions,
                 system=system,
                 inclusion=system,
                 # each particle is in its own exclusion group, to remove the
@@ -89,7 +94,7 @@ class KUPSNeighborList(NeighborList):
             ),
         )
         self.systems = Table(system_keys, Systems(cell=Cell.from_pbc(frame, pbc)))
-        cutoffs = Table(system_keys, jnp.array([cutoff]))
+        cutoffs = Table(system_keys, jnp.array([cutoff]) * u.angstrom)
 
         state = State(
             UniversalNeighborlistParameters.estimate(
@@ -100,7 +105,7 @@ class KUPSNeighborList(NeighborList):
         def compute(nl, particles, systems):
             edges = nl(particles, systems)
             valid = edges.indices.valid_mask.all(axis=-1)
-            vectors = edges.difference_vectors(particles, systems)[:, 0, :]
+            vectors = magnitudes(edges.difference_vectors(particles, systems)[:, 0, :])
             distances = jnp.where(valid, jnp.linalg.norm(vectors, axis=-1), 0.0)
             return valid.sum(), distances
 

@@ -53,9 +53,7 @@ class VesinVerletNeighborList(VesinNeighborListBase):
     run_by_default = False
 
     def __init__(self, atoms, cutoff, full_list, device="cpu"):
-        super().__init__(
-            atoms, cutoff, full_list, device, sorted=False, skin=0.2 * cutoff
-        )
+        super().__init__(atoms, cutoff, full_list, device, sorted=False, skin=1.0)
 
 
 class VesinSortedNeighborList(VesinNeighborListBase):
@@ -71,9 +69,7 @@ class VesinVerletSortedNeighborList(VesinNeighborListBase):
     run_by_default = False
 
     def __init__(self, atoms, cutoff, full_list, device="cpu"):
-        super().__init__(
-            atoms, cutoff, full_list, device, sorted=True, skin=0.2 * cutoff
-        )
+        super().__init__(atoms, cutoff, full_list, device, sorted=True, skin=1.0)
 
 
 # Forcing one algorithm or the other measures what `algorithm="auto"` has to

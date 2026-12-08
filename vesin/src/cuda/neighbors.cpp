@@ -121,13 +121,12 @@ void vesin::cuda::free_neighbors(VesinNeighborList& neighbors) {
 
     auto* extras = static_cast<vesin::cuda::CudaNeighborListExtras*>(neighbors.opaque);
 
-    // The stream of the last call might no longer exist, so everything
-    // below uses `cudaFree`. This does not wait for pending work using memory
-    // from `cudaMallocAsync`, so we have to wait for the end of the last
-    // calculation first.
-    if (extras->last_call != nullptr) {
-        GPULITE_CUDART_CALL(cudaEventSynchronize(extras->last_call));
-    }
+    // The stream of the last call might no longer exist, so everything below
+    // uses `cudaFree`, which does not wait for pending work using memory from
+    // `cudaMallocAsync`, so we have to wait for all such work first. This
+    // includes work queued by the caller after the last calculation (e.g.
+    // copying the outputs), on any stream, so we synchronize the whole device.
+    GPULITE_CUDART_CALL(cudaDeviceSynchronize());
 
     // only release the arrays allocated by vesin, not the pre-allocated ones
     GPULITE_CUDART_CALL(cudaFree(extras->allocated_outputs.pairs));

@@ -111,7 +111,7 @@ module vesin_c
         type(c_ptr) :: pairs = c_null_ptr
 
         !> Array of box shifts, one for each `pair`. This is only set if
-        !! `options.return_pairs` was `true` during the calculation.
+        !! `options.return_shifts` was `true` during the calculation.
         type(c_ptr) :: shifts = c_null_ptr
 
         !> Array of pair distance (i.e. distance between the two points), one for

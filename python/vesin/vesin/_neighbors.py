@@ -218,7 +218,7 @@ class NeighborList:
         copy=True,
     ) -> List[np.ndarray]:
         """
-        Compute the neighbor list for the system defined by ``positions``, ``box``, and
+        Compute the neighbor list for the system defined by ``points``, ``box``, and
         ``periodic``; returning the requested ``quantities``.
 
         ``quantities`` can contain any combination of the following values:
@@ -235,10 +235,17 @@ class NeighborList:
           hold all pairs, and all other outputs are filled with pseudo-pairs ``(-1,
           -1)`` and zero shifts, distances and vectors.
 
-        :param points: positions of all points in the system (this can be anything that
-            can be converted to a numpy or cupy array)
-        :param box: bounding box of the system (this can be anything that can be
-            converted to a numpy or cupy array)
+        The type of ``points`` decides where the calculation runs and the type of the
+        outputs. With a numpy array (or anything that can be converted to one), the
+        calculation runs on CPU and returns numpy arrays. With a cupy array or a torch
+        tensor, the calculation runs on the device of ``points`` (CPU or CUDA) and
+        returns arrays of the same type. CUDA calculations run on the current cupy or
+        torch stream for this device.
+
+        :param points: positions of all points in the system (this can be a cupy array,
+            a torch tensor, or anything that can be converted to a numpy array)
+        :param box: bounding box of the system, as a 3x3 matrix. This should be on the
+            same device as ``points``.
         :param periodic: should we use periodic boundary conditions? This can be a
             single boolean to enable/disable periodic boundary conditions in all
             directions, or a sequence of three booleans (one for each direction).

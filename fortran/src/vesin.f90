@@ -43,18 +43,18 @@ module vesin
         integer(c_size_t), pointer :: pairs(:,:) => null()
 
         !> Array of box shifts, one for each `pair`. This is only set if
-        !! `return_pairs` was set to `.true.` during intialization. The shape
+        !! `return_shifts` was set to `.true.` during initialization. The shape
         !! is `[3, length]`
         integer(c_int32_t), pointer :: shifts(:,:) => null()
 
         !> Array of pair distance (i.e. distance between the two points), one
         !! for each `pair`. This is only set if `return_distances` was set to
-        !! `.true.` during intialization. The shape is `[length]`
+        !! `.true.` during initialization. The shape is `[length]`
         real(c_double), pointer :: distances(:) => null()
 
         !> Array of pair vector (i.e. vector between the two points), one
         !! for each `pair`. This is only set if `return_vectors` was set to
-        !! `.true.` during intialization. The shape is `[3, length]`
+        !! `.true.` during initialization. The shape is `[3, length]`
         real(c_double), pointer :: vectors(:, :) => null()
 
     contains

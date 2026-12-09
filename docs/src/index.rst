@@ -150,6 +150,10 @@ Installation
 
             target_link_libraries(your-target vesin_torch)
 
+        The ``vesin_torch`` library does not have a C++ API, but it does
+        register a TorchScript extension when loaded, either by linking to it
+        like above, or with ``dlopen``.
+
         |logo-fortran| **Fortran:**
 
         To make the fortran bindings of the library available to CMake, you
@@ -242,6 +246,9 @@ Installation
         | ``VESIN_TORCH``              | Build (and install if ``VESIN_INSTALL=ON``) the  | OFF                                            |
         |                              | vesin_torch library                              |                                                |
         +------------------------------+--------------------------------------------------+------------------------------------------------+
+        | ``VESIN_JAX``                | Build (and install if ``VESIN_INSTALL=ON``) the  | OFF                                            |
+        |                              | vesin_jax library                                |                                                |
+        +------------------------------+--------------------------------------------------+------------------------------------------------+
         | ``VESIN_FORTRAN``            | Build (and install if ``VESIN_INSTALL=ON``) the  | OFF                                            |
         |                              | vesin_fortran library                            |                                                |
         +------------------------------+--------------------------------------------------+------------------------------------------------+
@@ -252,12 +259,25 @@ Installation
         Set ``VESIN_TORCH`` to ``ON`` to build and install the TorchScript
         bindings.
 
-        You can then compile your code, adding ``$PREFIX/include`` to the
-        compiler include path, ``$PREFIX/lib`` to the linker library path; and
-        linking to ``vesin_torch`` (typically with ``-lvesin_torch``).
+        These bindings have no C++ API, but they register a TorchScript
+        extension when loaded. You can register the extension by linking to the
+        ``vesin_torch`` library when building your own code (typically with
+        ``-lvesin_torch``), or by using ``dlopen`` to load the library at
+        runtime.
 
-        You'll need to also add to the include and linker path the path to the
-        same ``libtorch`` installation that was used to build the library.
+        |logo-jax| **JAX:**
+
+        Set ``VESIN_JAX`` to ``ON`` to build and install the JAX bindings.  You
+        should also set ``XLA_INCLUDE_DIR`` to the include path containing the
+        XLA headers. You can find them in a JAX installation with:
+
+        .. code-block:: bash
+
+            python -c "import jaxlib, os; print(os.path.join(os.path.dirname(jaxlib.__file__), 'include'))"
+
+        These bindings have no C++ API, and don't register any extension when
+        loaded. They are only meant to be used from the vesin-jax Python
+        package.
 
         |logo-fortran| **Fortran:**
 
@@ -513,8 +533,10 @@ Usage example
 
         The entry point for the Jax API is the
         :py:class:`vesin_jax.NeighborList` class, with the same API as
-        :py:class:`vesin.NeighborList`. This class can be used with
-        :py:func:`jax.jit`, :py:func:`jax.grad`, and other Jax transformations.
+        :py:class:`vesin.NeighborList`. The distances (``d``) and distance
+        vectors (``D``) are differentiable with respect to ``points`` and
+        ``box``, so this class can be used with :py:func:`jax.grad` and other
+        Jax transformations.
 
         .. code-block:: Python
 
@@ -522,8 +544,8 @@ Usage example
             import jax.numpy as jnp
             from vesin_jax import NeighborList
 
-            points = jnp.array([[0.0, 0.0, 0.0], [0.0, 1.3, 1.3]], dtype=jnp.float64)
-            box = 3.2 * jnp.eye(3, dtype=jnp.float64)
+            points = jnp.array([[0.0, 0.0, 0.0], [0.0, 1.3, 1.3]])
+            box = 3.2 * jnp.eye(3)
 
             calculator = NeighborList(cutoff=4.2, full_list=True)
             i, j, S, d = calculator.compute(
@@ -532,6 +554,29 @@ Usage example
                 periodic=True,
                 quantities="ijSd"
             )
+
+        Using the calculation inside :py:func:`jax.jit` or :py:func:`jax.vmap`
+        requires a static number of pairs, by setting either ``padded_to`` (a
+        fixed number of pairs for each point) or ``fixed_n_pairs`` (a fixed
+        total number of pairs). The ``"n"`` quantity then gives the actual
+        number of pairs, which can be used to detect when the neighbor list is
+        too small and needs to be re-created with a larger size:
+
+        .. code-block:: Python
+
+            calculator = NeighborList(cutoff=4.2, full_list=True, fixed_n_pairs=128)
+
+            @jax.jit
+            def compute(points, box):
+                return calculator.compute(
+                    points=points,
+                    box=box,
+                    periodic=True,
+                    quantities="ijSdn",
+                )
+
+            i, j, S, d, n = compute(points, box)
+            # the last `128 - n` pairs are `(-1, -1)` padding
 
 
 API Reference

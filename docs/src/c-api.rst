@@ -19,3 +19,9 @@ Vesin's C API is defined in the ``vesin.h`` header. The main function is
 .. doxygenenum:: VesinDeviceKind
 
 .. doxygenenum:: VesinAlgorithm
+
+.. doxygendefine:: VESIN_SUCCESS
+
+.. doxygendefine:: VESIN_FAILURE
+
+.. doxygendefine:: VESIN_OUTPUT_TOO_SMALL

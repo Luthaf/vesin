@@ -27,7 +27,6 @@ if (VESIN_MAIN_PROJECT)
 endif()
 
 option(VESIN_INSTALL "Install Vesin's headers and libraries" ${VESIN_MAIN_PROJECT})
-option(VESIN_JAX_BUILD_TESTS "Build and run the vesin-jax C++ tests" OFF)
 
 add_subdirectory(vesin)
 
@@ -70,11 +69,6 @@ set_target_properties(vesin_jax PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
 )
-
-if (VESIN_JAX_BUILD_TESTS)
-    enable_testing()
-    add_subdirectory(tests)
-endif()
 
 #------------------------------------------------------------------------------#
 # Installation configuration

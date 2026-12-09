@@ -125,7 +125,7 @@ enum VesinDeviceKind {
     VesinUnknownDevice = 0,
     /// CPU device
     VesinCPU = 1,
-    // CUDA device
+    /// CUDA device
     VesinCUDA = 2,
 };
 
@@ -193,14 +193,14 @@ struct VESIN_API VesinNeighborList {
     /// pair), containing `length` elements.
     size_t (*pairs)[2];
     /// Array of box shifts, one for each `pair`. This is only set if
-    /// `options.return_pairs` was `true` during the calculation.
+    /// `options.return_shifts` was `true` during the calculation.
     int32_t (*shifts)[3];
     /// Array of pair distance (i.e. distance between the two points), one for
     /// each pair. This is only set if `options.return_distances` was `true`
     /// during the calculation.
     double* distances;
     /// Array of pair vector (i.e. vector between the two points), one for
-    /// each pair. This is only set if `options.return_vector` was `true`
+    /// each pair. This is only set if `options.return_vectors` was `true`
     /// during the calculation.
     double (*vectors)[3];
 
@@ -210,7 +210,7 @@ struct VESIN_API VesinNeighborList {
     // TODO: custom memory allocators?
 };
 
-/// Free all allocated memory inside a `VesinNeighborList`, according the it's
+/// Free all allocated memory inside a `VesinNeighborList`, according to its
 /// `device`.
 void VESIN_API vesin_free(struct VesinNeighborList* neighbors);
 
@@ -236,7 +236,7 @@ void VESIN_API vesin_free(struct VesinNeighborList* neighbors);
 ///     this is ignored. This should contain the three vectors of the bounding
 ///     box, one vector per row of the matrix.
 /// @param periodic is the system using periodic boundary conditions? This
-//      should be an array of three booleans, one for each dimension.
+///     should be an array of three booleans, one for each dimension.
 /// @param device device where the `points` and `box` data is allocated.
 /// @param stream stream on which to run the calculation
 /// @param options options for the calculation

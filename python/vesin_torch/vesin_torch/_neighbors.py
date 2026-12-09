@@ -185,7 +185,7 @@ class NeighborList:
         copy: bool = True,
     ) -> List[torch.Tensor]:
         """
-        Compute the neighbor list for the system defined by ``positions``, ``box``, and
+        Compute the neighbor list for the system defined by ``points``, ``box``, and
         ``periodic``; returning the requested ``quantities``.
 
         ``quantities`` can contain any combination of the following values:

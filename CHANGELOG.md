@@ -6,7 +6,7 @@ changelog](https://keepachangelog.com/en/1.1.0/) format. This project follows
 
 ## [Unreleased](https://github.com/luthaf/vesin/)
 
-<!-- Possible sections for each package:
+<!-- Possible sections:
 
 ### Added
 
@@ -16,6 +16,8 @@ changelog](https://keepachangelog.com/en/1.1.0/) format. This project follows
 
 ### Removed
 -->
+
+## [Version 0.7.0](https://github.com/Luthaf/vesin/releases/tag/v0.7.0) - 2026-12-09
 
 ### Added
 
@@ -38,7 +40,6 @@ changelog](https://keepachangelog.com/en/1.1.0/) format. This project follows
   padding with invalid pairs `(-1, -1)` after the actual ones.
 - `quantities` now accept a `"n"` option, returning the total number of pairs
   found.
-- Added support for PyTorch v2.15 in the PyPI wheels
 
 #### vesin (Python)
 
@@ -64,8 +65,6 @@ changelog](https://keepachangelog.com/en/1.1.0/) format. This project follows
 
 ### Removed
 
-- Support for Python 3.10. The minimal supported version is now Python 3.11.
-- Support for PyTorch <2.7
 - The `VESIN_CUDA_MAX_PAIRS_PER_POINT` environment variable and the
   `VESIN_CUDA_AT_LEAST_PAIRS_PER_POINT` compile-time option. Neither is needed
   any more: when the code finds more pairs than it reserved room for, it now
@@ -74,6 +73,17 @@ changelog](https://keepachangelog.com/en/1.1.0/) format. This project follows
 - The C++ API of `vesin-torch` (the `vesin_torch.hpp` header and
   `vesin_torch::NeighborListHolder` class) was removed. `vesin-torch` is now
   only available from Python and TorchScript.
+
+## [Version 0.6.3](https://github.com/Luthaf/vesin/releases/tag/v0.6.3) - 2026-11-27
+
+### Removed
+
+- Support for Python 3.10. The minimal supported version is now Python 3.11.
+- Support for older PyTorch. The minimal supported version is now PyTorch v2.7
+
+### Added
+
+- Added support for PyTorch v2.15 in the PyPI wheels
 
 ## [Version 0.6.2](https://github.com/Luthaf/vesin/releases/tag/v0.6.2) - 2026-09-28
 

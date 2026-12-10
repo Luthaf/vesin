@@ -1,0 +1,17 @@
+# Benchmarks environment with CUDA 12 support
+-r requirements-common.txt
+
+# torch stopped publishing CUDA 12 builds after 2.14
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch <2.15
+
+jax[cuda12]
+
+# warp-lang on PyPI is built against CUDA 13, CUDA 12 builds are only on GitHub
+warp-lang @ https://github.com/NVIDIA/warp/releases/download/v1.20.0/warp_lang-1.20.0+cu12-py3-none-manylinux_2_28_x86_64.whl ; platform_machine == "x86_64"
+warp-lang @ https://github.com/NVIDIA/warp/releases/download/v1.20.0/warp_lang-1.20.0+cu12-py3-none-manylinux_2_34_aarch64.whl ; platform_machine == "aarch64"
+
+# the matscipy-neighbours wheels are CPU-only, build it from source with the GPU
+# backend. This uses the nvcc on PATH, which should come from CUDA 12.
+--no-binary matscipy-neighbours
+matscipy-neighbours --config-settings=cmake.define.ENABLE_CUDA=ON --config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=native

@@ -1,0 +1,13 @@
+# Benchmarks environment with CUDA 13 support
+-r requirements-common.txt
+
+# torch and warp-lang on PyPI are built against CUDA 13
+torch
+warp-lang
+
+jax[cuda13]
+
+# the matscipy-neighbours wheels are CPU-only, build it from source with the GPU
+# backend. This uses the nvcc on PATH, which should come from CUDA 13.
+--no-binary matscipy-neighbours
+matscipy-neighbours --config-settings=cmake.define.ENABLE_CUDA=ON --config-settings=cmake.define.CMAKE_CUDA_ARCHITECTURES=native

@@ -1,0 +1,14 @@
+# Dependencies shared by all variants of the benchmarks environment. Do not
+# install this file directly, use one of requirements-cpu.txt,
+# requirements-cu12.txt or requirements-cu13.txt instead.
+#
+# NNPOps is not listed here since it must be built against the version of torch
+# installed by these files, see setup.sh.
+ase
+kups
+matscipy
+mlipops
+nvalchemi-toolkit-ops
+pymatgen
+sisl
+zstandard

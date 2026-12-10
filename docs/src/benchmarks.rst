@@ -4,15 +4,16 @@ Benchmarks
 ==========
 
 Here are some benchmarks comparing the following neighbor list implementations:
-vesin, `ase`_, `nvalchemi`_, `pymatgen`_, `matscipy`_, `sisl`_, `NNPOps`_,
-`mlipops`_, and `kups`_. The code defining these benchmarks is available on
-`GitHub <bench-code_>`_; the results below are for an AMD EPYC 9334 CPU and an
-NVIDIA H100 GPU.
+vesin, `ase`_, `nvalchemi`_, `pymatgen`_, `matscipy`_, `matscipy-neighbours`_,
+`sisl`_, `NNPOps`_, `mlipops`_, and `kups`_. The code defining these benchmarks
+is available on `GitHub <bench-code_>`_; the results below are for an AMD EPYC
+9334 CPU and an NVIDIA H100 GPU.
 
 .. _ase: https://docs.ase-lib.org/ase/neighborlist.html
 .. _nvalchemi: https://nvidia.github.io/nvalchemi-toolkit-ops/main/userguide/components/neighborlist.html
 .. _pymatgen: https://pymatgen.org/pymatgen.core.html#pymatgen.core.structure.IStructure.get_neighbor_list
 .. _matscipy: http://libatoms.github.io/matscipy/tools/neighbour_list.html
+.. _matscipy-neighbours: https://libatoms.github.io/matscipy-neighbours/
 .. _sisl: https://zerothi.github.io/sisl/api/geom/generated/sisl.geom.NeighborFinder.html
 .. _NNPOps: https://github.com/openmm/NNPOps/
 .. _mlipops: https://openmm.github.io/mlipops/latest/generated/mlipops.NeighborList.html

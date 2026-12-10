@@ -1,0 +1,8 @@
+# Benchmarks environment without GPU support
+-r requirements-common.txt
+
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+
+jax
+matscipy-neighbours

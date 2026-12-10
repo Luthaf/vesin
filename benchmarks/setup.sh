@@ -7,6 +7,8 @@
 # This must run inside an activated virtual environment, or with PYTHON pointing
 # to the python executable of one. Other environment variables:
 #
+# - VARIANT             which requirements-$VARIANT.txt to install: cpu (default),
+#                       cu12 or cu13
 # - LAMMPS_VERSION      git tag/branch of LAMMPS to build
 # - LAMMPS_BUILD_DIR    where to clone and build LAMMPS (default: benchmarks/build)
 # - OpenMP_ROOT         where to find OpenMP (defaults to Homebrew's libomp on macOS)
@@ -16,6 +18,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PYTHON="${PYTHON:-python}"
+VARIANT="${VARIANT:-cpu}"
 LAMMPS_VERSION="${LAMMPS_VERSION:-stable_30Sep2026_update1}"
 LAMMPS_BUILD_DIR="${LAMMPS_BUILD_DIR:-$SCRIPT_DIR/build}"
 
@@ -25,7 +28,18 @@ if ! "$PYTHON" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)'; then
 fi
 PYTHON="$("$PYTHON" -c 'import sys; print(sys.executable)')"
 
-"$PYTHON" -m pip install -r "$SCRIPT_DIR/requirements.txt"
+REQUIREMENTS="$SCRIPT_DIR/requirements-$VARIANT.txt"
+if [ "$VARIANT" = "common" ] || [ ! -f "$REQUIREMENTS" ]; then
+    echo "error: unknown VARIANT '$VARIANT', expected cpu, cu12 or cu13" >&2
+    exit 1
+fi
+"$PYTHON" -m pip install -r "$REQUIREMENTS"
+
+# NNPOps compiles a torch extension. Build it against the torch installed above,
+# since build isolation would build it against the latest torch release instead.
+"$PYTHON" -m pip install "setuptools>=64" "setuptools-scm>=8"
+"$PYTHON" -m pip install --no-build-isolation --check-build-dependencies \
+    "NNPOps @ git+https://github.com/openmm/NNPOps@v0.7#subdirectory=src"
 
 LAMMPS_SOURCE="$LAMMPS_BUILD_DIR/lammps-$LAMMPS_VERSION"
 if [ ! -d "$LAMMPS_SOURCE" ]; then

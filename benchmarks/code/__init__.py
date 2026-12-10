@@ -9,6 +9,7 @@ from ._ase import ASENeighborList
 from ._kups import KUPSNeighborList
 from ._lammps import LAMMPSNeighborList
 from ._matscipy import MatscipyNeighborList
+from ._matscipy_neighbours import MatscipyNeighboursNeighborList
 from ._mlipops import MLipopsNeighborList
 from ._nnpops import NNPOpsNeighborList
 from ._nvalchemi import NValchemiNeighborList
@@ -24,33 +25,13 @@ from ._vesin import (
 )
 
 
-__all__ = [
-    "ASENeighborList",
-    "KUPSNeighborList",
-    "LAMMPSNeighborList",
-    "MLipopsNeighborList",
-    "MatscipyNeighborList",
-    "NNPOpsNeighborList",
-    "NValchemiNeighborList",
-    "PymatgenNeighborList",
-    "SislNeighborList",
-    "VesinBruteForceNeighborList",
-    "VesinCellListNeighborList",
-    "VesinNeighborList",
-    "VesinSortedNeighborList",
-    "VesinVerletNeighborList",
-    "VesinVerletSortedNeighborList",
-    "all_implementations",
-    "default_implementations",
-    "get_implementation",
-]
-
 _IMPLEMENTATIONS = {
     cls.name: cls
     for cls in (
         ASENeighborList,
         LAMMPSNeighborList,
         MatscipyNeighborList,
+        MatscipyNeighboursNeighborList,
         PymatgenNeighborList,
         SislNeighborList,
         VesinNeighborList,

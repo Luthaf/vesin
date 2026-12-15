@@ -17,7 +17,7 @@ if [ -z "$cuda_ver" ] && command -v nvcc >/dev/null 2>&1; then
 fi
 
 if [ -z "$cuda_ver" ]; then
-    err "Could not detect CUDA version from nvidia-smi or nvcc. Exiting."
+    echo "error: could not detect the CUDA version from nvidia-smi or nvcc" >&2
     exit 1
 fi
 

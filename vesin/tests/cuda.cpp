@@ -413,6 +413,90 @@ TEST_CASE("CUDA pre-allocated output arrays") {
     check_cuda(cudaFree(d_periodic));
 }
 
+TEST_CASE("CUDA unified memory") {
+    int32_t n_devices = 0;
+    check_cuda(cudaGetDeviceCount(&n_devices));
+    REQUIRE(n_devices > 0);
+    check_cuda(cudaSetDevice(0));
+
+    // two points, only neighbors through the periodic boundary along x
+    size_t n_points = 2;
+    double (*points)[3] = nullptr;
+    double (*box)[3] = nullptr;
+    bool* periodic = nullptr;
+    check_cuda(cudaMallocManaged(&points, sizeof(double[3]) * n_points));
+    check_cuda(cudaMallocManaged(&box, sizeof(double[3]) * 3));
+    check_cuda(cudaMallocManaged(&periodic, sizeof(bool) * 3));
+    for (size_t i = 0; i < 3; i++) {
+        points[0][i] = i == 0 ? 0.5 : 5.0;
+        points[1][i] = i == 0 ? 9.5 : 5.0;
+        for (size_t j = 0; j < 3; j++) {
+            box[i][j] = i == j ? 10.0 : 0.0;
+        }
+        periodic[i] = true;
+    }
+
+    size_t (*pairs)[2] = nullptr;
+    double* distances = nullptr;
+    check_cuda(cudaMallocManaged(&pairs, sizeof(size_t[2]) * 2));
+    check_cuda(cudaMallocManaged(&distances, sizeof(double) * 2));
+
+    auto expected = std::vector<std::array<size_t, 2>>{{0, 1}, {1, 0}};
+    for (auto algorithm : {VesinBruteForce, VesinCellList}) {
+        for (double skin : {0.0, 0.3}) {
+            for (bool pre_allocated : {false, true}) {
+                auto options = VesinOptions();
+                options.cutoff = 1.5;
+                options.full = true;
+                options.algorithm = algorithm;
+                options.skin = skin;
+                options.return_distances = true;
+                options.pre_allocated_outputs = pre_allocated;
+
+                auto neighbors = VesinNeighborList();
+                // the second call re-uses the Verlet cache if there is one
+                for (size_t repeat = 0; repeat < 2; repeat++) {
+                    if (pre_allocated) {
+                        neighbors.pairs = pairs;
+                        neighbors.distances = distances;
+                        neighbors.length = 2;
+                    }
+
+                    const char* error_message = nullptr;
+                    auto status = vesin_neighbors(
+                        points,
+                        n_points,
+                        box,
+                        periodic,
+                        {VesinCUDA, 0},
+                        nullptr,
+                        options,
+                        &neighbors,
+                        &error_message
+                    );
+                    INFO((error_message == nullptr ? "" : error_message));
+                    REQUIRE(status == VESIN_SUCCESS);
+                    CHECK(sorted_pairs(neighbors) == expected);
+
+                    double actual_distances[2] = {0.0, 0.0};
+                    check_cuda(cudaMemcpy(
+                        actual_distances, neighbors.distances, sizeof(double) * 2, cudaMemcpyDeviceToHost
+                    ));
+                    CHECK(std::abs(actual_distances[0] - 1.0) < 1e-12);
+                    CHECK(std::abs(actual_distances[1] - 1.0) < 1e-12);
+                }
+                vesin_free(&neighbors);
+            }
+        }
+    }
+
+    check_cuda(cudaFree(points));
+    check_cuda(cudaFree(box));
+    check_cuda(cudaFree(periodic));
+    check_cuda(cudaFree(pairs));
+    check_cuda(cudaFree(distances));
+}
+
 // Copy all the outputs of `neighbors` to the host, sorted by pair to compare
 // algorithms producing them in an unspecified order
 static std::vector<std::array<double, 9>> all_outputs(const VesinNeighborList& neighbors, cudaStream_t stream) {

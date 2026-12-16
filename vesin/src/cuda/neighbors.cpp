@@ -35,10 +35,12 @@ static std::optional<cudaPointerAttributes> get_ptr_attributes(const void* ptr) 
     }
 }
 
+/// Check if the GPU can use this pointer, i.e. if it points to device or unified
+/// (managed) memory
 static bool is_device_ptr(const std::optional<cudaPointerAttributes>& maybe_attr, const char* name) {
     if (maybe_attr) {
         const cudaPointerAttributes& attr = *maybe_attr;
-        return (attr.type == cudaMemoryTypeDevice);
+        return attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
     } else {
         throw std::runtime_error(
             "failed to resolve attributes for pointer: " + std::string(name)
@@ -46,8 +48,9 @@ static bool is_device_ptr(const std::optional<cudaPointerAttributes>& maybe_attr
     }
 }
 
-/// Check that `ptr` points to CUDA device memory, and return the id of the
-/// corresponding device. This only queries the pointer attributes once.
+/// Check that `ptr` points to CUDA device or unified (managed) memory, and
+/// return the id of the corresponding device. This only queries the pointer
+/// attributes once.
 static int32_t check_device_ptr(const void* ptr, const char* name) {
     auto maybe_attr = get_ptr_attributes(ptr);
     if (!is_device_ptr(maybe_attr, name)) {
@@ -66,10 +69,9 @@ static int32_t get_device_id(const void* ptr) {
     auto maybe_attr = get_ptr_attributes(ptr);
     if (maybe_attr) {
         const cudaPointerAttributes& attr = *maybe_attr;
-        if (attr.type != cudaMemoryTypeDevice) {
-            return -1;
+        if (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged) {
+            return attr.device;
         }
-        return attr.device;
     }
     return -1;
 }

@@ -1,5 +1,5 @@
 import ctypes
-from ctypes import POINTER
+import math
 from typing import List, Optional, Sequence, Union
 
 import numpy as np
@@ -20,6 +20,12 @@ from ._c_api import (
 )
 from ._c_lib import get_library
 
+
+NUMPY_DTYPES = {
+    ctypes.c_size_t: np.dtype(np.uint64),
+    ctypes.c_int32: np.dtype(np.int32),
+    ctypes.c_double: np.dtype(np.float64),
+}
 
 try:
     import cupy as cp
@@ -349,9 +355,9 @@ class NeighborList:
                     "NeighborList.compute does not support autograd for torch tensors"
                 )
 
-        points, points_ptr = get_ptr_fn(points, ctypes.c_double)
-        box, box_ptr = get_ptr_fn(box, ctypes.c_double)
-        periodic, periodic_ptr = get_ptr_fn(periodic, ctypes.c_bool)
+        points, points_ptr = get_ptr_fn(points)
+        box, box_ptr = get_ptr_fn(box)
+        periodic, periodic_ptr = get_ptr_fn(periodic)
 
         if self._neighbors.device.type != VesinUnknownDevice:
             if (
@@ -380,9 +386,8 @@ class NeighborList:
 
             def allocate(name, shape, dtype):
                 array = empty_array_fn(shape, dtype=dtype, device_like=points)
-                array, ptr = get_ptr_fn(array, dtype)
-                field_type = dict(VesinNeighborList._fields_)[name]
-                setattr(self._neighbors, name, ctypes.cast(ptr, field_type))
+                array, ptr = get_ptr_fn(array)
+                setattr(self._neighbors, name, ptr)
                 return array
 
             # vesin stores pairs as `size_t`, and we return them as `int64` views
@@ -436,11 +441,6 @@ class NeighborList:
             if vectors is not None:
                 vectors[n_written:] = 0.0
 
-            if distances is not None:
-                distances = to_dtype_fn(distances, output_float_dtype)
-            if vectors is not None:
-                vectors = to_dtype_fn(vectors, output_float_dtype)
-
             # these arrays are owned by the caller, there is no need to copy
             # them. We still copy the `i`/`j` columns below to make them
             # contiguous.
@@ -483,7 +483,6 @@ class NeighborList:
                     owner=self._neighbors,
                     device=self._neighbors.device,
                 )
-                distances = to_dtype_fn(distances, output_float_dtype)
             if "D" in quantities:
                 vectors = ptr_to_array_fn(
                     self._neighbors.vectors,
@@ -492,10 +491,9 @@ class NeighborList:
                     owner=self._neighbors,
                     device=self._neighbors.device,
                 )
-                vectors = to_dtype_fn(vectors, output_float_dtype)
 
-        # assemble output
-
+        # assemble output. Distances and vectors might need to be converted to the dtype
+        # of the inputs, this is done together with the copy to only copy them once.
         data = []
         if "n" in quantities:
             n_pairs_array = empty_array_fn((), dtype=int64_dtype, device_like=points)
@@ -527,16 +525,10 @@ class NeighborList:
                     data.append(shifts)
 
             elif quantity == "d":
-                if copy_owned:
-                    data.append(copy_array_fn(distances))
-                else:
-                    data.append(distances)
+                data.append(to_dtype_fn(distances, output_float_dtype, copy=copy_owned))
 
             elif quantity == "D":
-                if copy_owned:
-                    data.append(copy_array_fn(vectors))
-                else:
-                    data.append(vectors)
+                data.append(to_dtype_fn(vectors, output_float_dtype, copy=copy_owned))
 
             elif quantity == "n":
                 data.append(n_pairs_array)
@@ -557,28 +549,34 @@ def _numpy_asarray(array, device_like) -> np.ndarray:
 def _is_floating_dtype(dtype, use_torch: bool) -> bool:
     if use_torch:
         return dtype.is_floating_point
-    return np.issubdtype(dtype, np.floating)
+    return dtype.kind == "f"
 
 
-def _numpy_to_dtype(array: np.ndarray, dtype) -> np.ndarray:
-    return array.astype(dtype)
+def _numpy_to_dtype(array: np.ndarray, dtype, copy=False) -> np.ndarray:
+    return array.astype(dtype, copy=copy)
 
 
 def _numpy_empty(shape, dtype, device_like) -> np.ndarray:
     return np.empty(shape, dtype=dtype)
 
 
-def _numpy_get_ptr(array: np.ndarray, dtype) -> (np.ndarray, POINTER):
+def _numpy_get_ptr(array: np.ndarray) -> (np.ndarray, int):
     array = np.ascontiguousarray(array)
-    return array, array.ctypes.data_as(POINTER(dtype))
+    if not array.flags.aligned:
+        # e.g. a field in a packed structured array
+        array = array.copy()
+    return array, array.ctypes.data
 
 
 def _ptr_to_numpy(ptr, shape, dtype, owner, device):
     """
-    Helper to convert a ctypes pointer to a NumPy array.
+    Helper to convert a pointer (as an integer) to a NumPy array.
     """
     assert device.type == VesinCPU, "Array is not on CPU"
-    return np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(dtype)), shape=shape)
+    # this is a lot faster than `np.ctypeslib.as_array`
+    size = math.prod(shape) * ctypes.sizeof(dtype)
+    buffer = (ctypes.c_char * size).from_address(ptr)
+    return np.ndarray(shape, dtype=NUMPY_DTYPES[dtype], buffer=buffer)
 
 
 ########################################################################################
@@ -591,8 +589,8 @@ def _cupy_asarray(array, device_like) -> "cp.ndarray":
     return cp.asarray(array)
 
 
-def _cupy_to_dtype(array: "cp.ndarray", dtype) -> "cp.ndarray":
-    return array.astype(dtype)
+def _cupy_to_dtype(array: "cp.ndarray", dtype, copy=False) -> "cp.ndarray":
+    return array.astype(dtype, copy=copy)
 
 
 def _cupy_empty(shape, dtype, device_like) -> "cp.ndarray":
@@ -600,20 +598,18 @@ def _cupy_empty(shape, dtype, device_like) -> "cp.ndarray":
         return cp.empty(shape, dtype=dtype)
 
 
-def _cupy_get_ptr(array: "cp.ndarray", dtype) -> ("cp.ndarray", POINTER):
+def _cupy_get_ptr(array: "cp.ndarray") -> ("cp.ndarray", int):
     array = cp.ascontiguousarray(array)
-    ptr = ctypes.cast(ctypes.c_void_p(array.data.ptr), POINTER(dtype))
-    return array, ptr
+    return array, array.data.ptr
 
 
 def _ptr_to_cupy(ptr, shape, dtype, owner, device):
     """
-    Helper to convert a ctypes pointer to a CuPy array.
+    Helper to convert a pointer (as an integer) to a CuPy array.
     """
     assert device.type == VesinCUDA, "Array is not on CUDA device"
-    ptr_val = ctypes.cast(ptr, ctypes.c_void_p).value
     size = np.prod(shape) * ctypes.sizeof(dtype)
-    mem = cp.cuda.memory.UnownedMemory(ptr_val, size, owner, device.device_id)
+    mem = cp.cuda.memory.UnownedMemory(ptr, size, owner, device.device_id)
     return cp.ndarray(
         shape, dtype=CUPY_DTYPES[dtype], memptr=cp.cuda.MemoryPointer(mem, 0)
     )
@@ -630,8 +626,8 @@ def _torch_asarray(array, device_like) -> "torch.Tensor":
         return tensor
 
 
-def _torch_to_dtype(array: "torch.Tensor", dtype) -> "torch.Tensor":
-    return array.to(dtype)
+def _torch_to_dtype(array: "torch.Tensor", dtype, copy=False) -> "torch.Tensor":
+    return array.to(dtype, copy=copy)
 
 
 def _torch_empty(shape, dtype, device_like) -> "torch.Tensor":
@@ -639,9 +635,9 @@ def _torch_empty(shape, dtype, device_like) -> "torch.Tensor":
     return torch.empty(size=shape, dtype=dtype, device=device_like.device)
 
 
-def _torch_get_ptr(array: "torch.Tensor", dtype) -> ("torch.Tensor", POINTER):
+def _torch_get_ptr(array: "torch.Tensor") -> ("torch.Tensor", int):
     array = array.contiguous()
-    return array, ctypes.cast(ctypes.c_void_p(array.data_ptr()), POINTER(dtype))
+    return array, array.data_ptr()
 
 
 class _CudaArrayInterface:
@@ -659,13 +655,12 @@ class _CudaArrayInterface:
     def __init__(self, ptr, shape, dtype, owner):
         self._owner = owner
 
-        address = ctypes.cast(ptr, ctypes.c_void_p).value
-        assert address is not None, "can not share a NULL device pointer"
+        assert ptr is not None, "can not share a NULL device pointer"
 
         self.__cuda_array_interface__ = {
             "shape": tuple(shape),
             "typestr": np.dtype(dtype).str,
-            "data": (address, False),
+            "data": (ptr, False),
             # our output arrays are always C-contiguous
             "strides": None,
             # vesin launches its kernels on the legacy default stream (1)
@@ -676,7 +671,7 @@ class _CudaArrayInterface:
 
 def _ptr_to_torch(ptr, shape, dtype, owner, device):
     """
-    Helper to convert a ctypes pointer to a Torch tensor.
+    Helper to convert a pointer (as an integer) to a Torch tensor.
     """
 
     if device.type == VesinCPU:

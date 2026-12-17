@@ -381,6 +381,65 @@ def test_dtype(dtype):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_copy(dtype):
+    box = np.eye(3, dtype=dtype) * 3.0
+    points = np.random.default_rng(0).random((100, 3), dtype=dtype) * 3.0
+    quantities = "ijPSDd"
+
+    calculator = NeighborList(cutoff=2, full_list=True)
+    copied = calculator.compute(points, box, True, quantities, copy=True)
+    expected = [array.copy() for array in copied]
+
+    views_1 = calculator.compute(points, box, True, quantities, copy=False)
+    views_2 = calculator.compute(points, box, True, quantities, copy=False)
+    for name, a, b, c in zip(quantities, copied, views_1, views_2, strict=True):
+        np.testing.assert_array_equal(a, b)
+        assert not np.shares_memory(a, b)
+        # float32 outputs have to be converted, and can not be views
+        is_view = dtype == np.float64 or name not in "Dd"
+        assert np.shares_memory(b, c) == is_view
+
+    # running another calculation does not change the copied arrays
+    calculator.compute(0.9 * points, box, True, quantities)
+    for array, reference in zip(copied, expected, strict=True):
+        np.testing.assert_array_equal(array, reference)
+
+
+def test_inputs_memory_layout():
+    """The inputs are used without a copy, unless their memory layout requires one"""
+    box = np.array([[3.0, 0.0, 0.0], [0.5, 3.2, 0.0], [0.1, 0.3, 3.4]])
+    points = np.random.default_rng(0).random((100, 3)) * 3.0
+    quantities = "PSDd"
+
+    calculator = NeighborList(cutoff=2, full_list=True)
+    expected = calculator.compute(points, box, True, quantities)
+
+    unaligned = np.zeros(100, dtype=[("type", np.int8), ("position", np.float64, 3)])
+    unaligned["position"] = points
+    assert not unaligned["position"].flags.aligned
+
+    strided = np.zeros((200, 6))
+    strided[::2, ::2] = points
+
+    read_only = points.copy()
+    read_only.flags.writeable = False
+
+    for other_points, other_box in [
+        (np.asfortranarray(points), np.asfortranarray(box)),
+        (strided[::2, ::2], box),
+        (unaligned["position"], box),
+        (read_only, box),
+        (points.astype(">f8"), box.astype(">f8")),
+    ]:
+        initial = other_points.copy()
+        results = calculator.compute(other_points, other_box, True, quantities)
+        for array, reference in zip(results, expected, strict=True):
+            np.testing.assert_array_equal(array, reference)
+
+        np.testing.assert_array_equal(other_points, initial)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_dtype_empty_neighbors(dtype):
     """Dtype must be preserved even when no pairs are found (n_pairs == 0)."""
     box = np.eye(3, dtype=dtype) * 10.0

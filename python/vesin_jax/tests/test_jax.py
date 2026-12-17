@@ -1,3 +1,5 @@
+import os
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -44,9 +46,12 @@ ALL_OPTIONS_IDS = STATIC_OPTIONS_IDS + ["dynamic"]
 DEVICES = jax.devices("cpu")
 try:
     DEVICES += jax.devices("cuda")
-except RuntimeError:
+except RuntimeError as e:
     # no cuda available
-    pass
+    if os.environ.get("VESIN_TESTS_REQUIRE_CUDA") == "1":
+        raise RuntimeError(
+            "VESIN_TESTS_REQUIRE_CUDA=1, but JAX has no CUDA device"
+        ) from e
 
 
 @pytest.mark.parametrize("options", STATIC_OPTIONS, ids=STATIC_OPTIONS_IDS)

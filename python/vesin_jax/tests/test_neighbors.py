@@ -1,3 +1,5 @@
+import os
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -8,9 +10,12 @@ from vesin_jax import NeighborList
 DEVICES = jax.devices("cpu")
 try:
     DEVICES += jax.devices("cuda")
-except RuntimeError:
+except RuntimeError as e:
     # no cuda available
-    pass
+    if os.environ.get("VESIN_TESTS_REQUIRE_CUDA") == "1":
+        raise RuntimeError(
+            "VESIN_TESTS_REQUIRE_CUDA=1, but JAX has no CUDA device"
+        ) from e
 
 
 @pytest.fixture(autouse=True, params=[True, False], ids=["x64", "x32"])

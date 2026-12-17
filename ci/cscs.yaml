@@ -28,6 +28,10 @@ test tox:
     - tox --workdir /tmp/tox/ -e check-cuda-available
     - tox --workdir /tmp/tox/
   variables:
+    # jax only sees the GPU with its CUDA plugin, and the vesin-jax tests fail
+    # instead of running on the CPU alone if it is missing
+    VESIN_TESTS_JAX_EXTRAS: cuda13
+    VESIN_TESTS_REQUIRE_CUDA: 1
     SLURM_JOB_NUM_NODES: 1
     SLURM_PARTITION: normal
     SLURM_NTASKS: 1

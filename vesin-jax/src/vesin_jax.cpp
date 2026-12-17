@@ -35,7 +35,8 @@ static_assert(sizeof(size_t) == sizeof(int64_t), "vesin-jax requires 64-bit size
 // the FFI handlers and the state lifecycle functions, which are the only
 // symbols used by jaxlib and the Python code.
 extern "C" {
-VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_create_state(XLA_FFI_CallFrame* call_frame);
+VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_create_state_cpu(XLA_FFI_CallFrame* call_frame);
+VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_create_state_CUDA(XLA_FFI_CallFrame* call_frame);
 
 VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_compute_cpu(XLA_FFI_CallFrame* call_frame);
 VESIN_JAX_EXPORT XLA_FFI_Error* vesin_jax_compute_dynamic_cpu(XLA_FFI_CallFrame* call_frame);
@@ -87,10 +88,6 @@ private:
 /// then re-used across multiple devices.
 class VesinJaxState {
 public:
-    /// Type id used by XLA to identify this type when it is used as
-    /// `ffi::State`, set when registering the type with XLA
-    static ffi::TypeId id;
-
     VesinJaxState() = default;
 
     ~VesinJaxState() {
@@ -126,16 +123,40 @@ private:
     std::map<VesinDevice, DeviceNeighbors, VesinDeviceCompare> devices_;
 };
 
-ffi::TypeId VesinJaxState::id = {};
+/// `VesinJaxState` used as the `ffi::State` of `vesin_jax_compute` on one
+/// platform.
+///
+/// XLA keeps a separate registry of FFI types for each platform, and each
+/// registry assigns its own type ids.
+template <VesinDeviceKind Platform>
+class VesinJaxPlatformState: public VesinJaxState {
+public:
+    static ffi::TypeId id;
+};
 
-/// Pointers to the type id and type info of `VesinJaxState`, used to register
-/// it as a FFI type with XLA (through `jax.ffi.register_ffi_type`)
-extern "C" VESIN_JAX_EXPORT ffi::TypeId* vesin_jax_state_type_id() {
-    return &VesinJaxState::id;
+template <VesinDeviceKind Platform>
+ffi::TypeId VesinJaxPlatformState<Platform>::id = {};
+
+using VesinJaxCpuState = VesinJaxPlatformState<VesinCPU>;
+using VesinJaxCudaState = VesinJaxPlatformState<VesinCUDA>;
+
+/// Pointers to the type id and type info of the state for each platform, used
+/// to register it as a FFI type with XLA (through `jax.ffi.register_ffi_type`)
+extern "C" VESIN_JAX_EXPORT ffi::TypeId* vesin_jax_state_type_id_cpu() {
+    return &VesinJaxCpuState::id;
 }
 
-extern "C" VESIN_JAX_EXPORT const XLA_FFI_TypeInfo* vesin_jax_state_type_info() {
-    static const auto TYPE_INFO = ffi::MakeTypeInfo<VesinJaxState>();
+extern "C" VESIN_JAX_EXPORT const XLA_FFI_TypeInfo* vesin_jax_state_type_info_cpu() {
+    static const auto TYPE_INFO = ffi::MakeTypeInfo<VesinJaxCpuState>();
+    return &TYPE_INFO;
+}
+
+extern "C" VESIN_JAX_EXPORT ffi::TypeId* vesin_jax_state_type_id_CUDA() {
+    return &VesinJaxCudaState::id;
+}
+
+extern "C" VESIN_JAX_EXPORT const XLA_FFI_TypeInfo* vesin_jax_state_type_info_CUDA() {
+    static const auto TYPE_INFO = ffi::MakeTypeInfo<VesinJaxCudaState>();
     return &TYPE_INFO;
 }
 
@@ -737,7 +758,7 @@ static auto cuda_binding() {
         .Ctx<ffi::ScratchAllocator>();
 }
 
-template <typename Binding>
+template <typename State, typename Binding>
 static auto compute_binding(Binding binding) {
     return std::move(binding)
         .template Arg<ffi::AnyBuffer>()
@@ -746,7 +767,7 @@ static auto compute_binding(Binding binding) {
         .template Ret<ffi::AnyBuffer>()
         .template Ret<ffi::BufferR2<ffi::S32>>()
         .template Ret<ffi::AnyBuffer>()
-        .template Ctx<ffi::State<VesinJaxState>>()
+        .template Ctx<ffi::State<State>>()
         .template Attr<double>("cutoff")
         .template Attr<bool>("full")
         .template Attr<bool>("sorted")
@@ -786,9 +807,10 @@ static auto copy_out_binding(Binding binding) {
 /// Create the state used by `vesin_jax_compute`. XLA calls this once for each
 /// instance of the custom call when instantiating an executable, and gives the
 /// same state to all executions of this executable.
-static ffi::ErrorOr<std::unique_ptr<VesinJaxState>> vesin_jax_create_state_impl() {
+template <typename State>
+static ffi::ErrorOr<std::unique_ptr<State>> vesin_jax_create_state_impl() {
     try {
-        auto state = std::make_unique<VesinJaxState>();
+        auto state = std::make_unique<State>();
         return state;
     } catch (const std::exception& e) {
         return ffi::Unexpected<ffi::Error>(ffi::Error::Internal(e.what()));
@@ -796,15 +818,21 @@ static ffi::ErrorOr<std::unique_ptr<VesinJaxState>> vesin_jax_create_state_impl(
 }
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    vesin_jax_create_state,
-    vesin_jax_create_state_impl,
+    vesin_jax_create_state_cpu,
+    vesin_jax_create_state_impl<VesinJaxCpuState>,
+    ffi::Ffi::BindInstantiate()
+);
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    vesin_jax_create_state_CUDA,
+    vesin_jax_create_state_impl<VesinJaxCudaState>,
     ffi::Ffi::BindInstantiate()
 );
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     vesin_jax_compute_cpu,
     on_cpu(vesin_jax_compute_impl),
-    compute_binding(cpu_binding())
+    compute_binding<VesinJaxCpuState>(cpu_binding())
 );
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -822,7 +850,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     vesin_jax_compute_CUDA,
     on_cuda(vesin_jax_compute_impl),
-    compute_binding(cuda_binding())
+    compute_binding<VesinJaxCudaState>(cuda_binding())
 );
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(

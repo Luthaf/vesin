@@ -17,6 +17,11 @@ changelog](https://keepachangelog.com/en/1.1.0/) format. This project follows
 ### Removed
 -->
 
+### Changed
+
+- Reduced the overhead of the Python bindings, by removing unnecessary copies of
+  the inputs and outputs and making the conversion from/to C pointers faster.
+
 ## [Version 0.7.0](https://github.com/Luthaf/vesin/releases/tag/v0.7.0) - 2026-12-09
 
 ### Added

@@ -1,5 +1,5 @@
 import ctypes
-from ctypes import ARRAY, POINTER
+from ctypes import POINTER
 
 
 VesinDeviceKind = ctypes.c_int
@@ -41,13 +41,16 @@ class VesinOptions(ctypes.Structure):
 
 
 class VesinNeighborList(ctypes.Structure):
+    # All the array pointers are declared as `void*` instead of their actual type, so
+    # that they can be used directly as integer addresses. Creating and casting typed
+    # ctypes pointers is slow enough to be noticeable when running on small systems.
     _fields_ = [
         ("length", ctypes.c_size_t),
         ("device", VesinDevice),
-        ("pairs", POINTER(ARRAY(ctypes.c_size_t, 2))),
-        ("shifts", POINTER(ARRAY(ctypes.c_int32, 3))),
-        ("distances", POINTER(ctypes.c_double)),
-        ("vectors", POINTER(ARRAY(ctypes.c_double, 3))),
+        ("pairs", ctypes.c_void_p),  # size_t (*)[2]
+        ("shifts", ctypes.c_void_p),  # int32_t (*)[3]
+        ("distances", ctypes.c_void_p),  # double*
+        ("vectors", ctypes.c_void_p),  # double (*)[3]
         ("opaque", ctypes.c_void_p),
     ]
 
@@ -57,10 +60,10 @@ def setup_functions(lib):
     lib.vesin_free.restype = None
 
     lib.vesin_neighbors.argtypes = [
-        POINTER(ctypes.c_double),  # points
+        ctypes.c_void_p,  # points, const double (*)[3]
         ctypes.c_size_t,  # n_points
-        POINTER(ctypes.c_double),  # box
-        POINTER(ctypes.c_bool),  # periodic
+        ctypes.c_void_p,  # box, const double[3][3]
+        ctypes.c_void_p,  # periodic, const bool[3]
         VesinDevice,  # device
         ctypes.c_void_p,  # stream
         VesinOptions,  # options

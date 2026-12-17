@@ -144,17 +144,20 @@ class NeighborList:
         points = system.positions.detach()
         box = system.cell.detach()
 
-        # computes neighbor list
+        # computes neighbor list. `P` and `S` are always copied when creating the
+        # samples with `torch.hstack` below, so only `D` might need an explicit copy.
         (P, S, D) = self._nl.compute(
             points=points,
             box=box,
             periodic=system.pbc,
             quantities="PSD",
-            copy=copy,
+            copy=False,
         )
         P = torch.as_tensor(P, dtype=torch.int32)
         S = torch.as_tensor(S, dtype=torch.int32)
         D = torch.as_tensor(D)
+        if copy:
+            D = D.clone()
 
         self._components = self._components.to(device=D.device)
         self._properties = self._properties.to(device=D.device)

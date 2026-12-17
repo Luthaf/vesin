@@ -50,9 +50,13 @@ class NanodropletCase(BenchmarkCase):
         targets = np.logspace(np.log10(10), np.log10(1_000_000), num=10)
 
         structures = []
+        n_cells_done = set()
         for target in targets:
             # atom count of the FCC sphere scales as 16/3 * pi * n_cells**3
             n_cells = max(1, int(round((target / (16.0 * np.pi / 3.0)) ** (1.0 / 3.0))))
+            if n_cells in n_cells_done:
+                continue
+            n_cells_done.add(n_cells)
             build = partial(_droplet_atoms, n_cells)
             structures.append(CaseStructure(label=str(int(target)), build=build))
 

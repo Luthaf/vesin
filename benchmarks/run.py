@@ -63,6 +63,26 @@ def parse_args(argv):
         help="List of devices to run on (default: all supported devices)",
     )
     parser.add_argument(
+        "--max-time",
+        type=float,
+        default=10.0,
+        help=(
+            "Skip the remaining structures of a case for a given implementation and "
+            "set of options once a single run takes more than this time, in seconds "
+            "(default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
+        "--max-cpu-memory-fraction",
+        type=float,
+        default=0.1,
+        help=(
+            "Skip the remaining structures of a case for a given implementation and "
+            "set of options once it uses more than this fraction of the total "
+            "available memory (default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
         "implementations",
         nargs="*",
         default=["all"],
@@ -120,6 +140,16 @@ def check_pairs(impl, device, n_pairs, reference, case_name, idx, cutoff, full_l
         )
 
 
+def format_pairs(n_pairs):
+    """Format a number of pairs in a compact way, e.g. 120, 2.8k, 523k or 34M"""
+    for unit, suffix in ((1e9, "G"), (1e6, "M"), (1e3, "k")):
+        # values just below the unit would be rounded to 1000 of the previous unit
+        if n_pairs >= 0.9995 * unit:
+            value = n_pairs / unit
+            return f"{value:.1f}{suffix}" if value < 9.95 else f"{value:.0f}{suffix}"
+    return str(n_pairs)
+
+
 def main(argv=None):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     args = parse_args(argv)
@@ -127,13 +157,13 @@ def main(argv=None):
     if args.single is not None:
         impl, device, case_name, idx, cutoff, full_list = args.single
         structure = get_case(case_name).structures()[int(idx)]
-        timing, n_pairs = run_benchmark(
+        timing, memory, n_pairs = run_benchmark(
             impl, device, structure.build(), float(cutoff), full_list == "True"
         )
         if n_pairs is None:
-            print("nan nan")
+            print("nan nan nan")
         else:
-            print(f"{n_pairs} {timing}")
+            print(f"{n_pairs} {timing} {memory}")
         return
 
     if args.case == "all":
@@ -144,6 +174,13 @@ def main(argv=None):
     tasks = select_tasks(args.implementations, args.device)
     name_width = max(len(f"{impl} ({device})") for impl, device in tasks)
 
+    # in bytes
+    max_cpu_memory = (
+        args.max_cpu_memory_fraction
+        * os.sysconf("SC_PAGE_SIZE")
+        * os.sysconf("SC_PHYS_PAGES")
+    )
+
     data = {}
     for case in cases:
         case_data = {"n_atoms": []}
@@ -153,13 +190,18 @@ def main(argv=None):
             case_data[impl][device] = {}
             for option in case.options:
                 list_kind = "full" if option.full_list else "half"
-                case_data[impl][device][f"cutoff_{option.cutoff}_{list_kind}"] = []
+                option_key = f"cutoff_{option.cutoff}_{list_kind}"
+                case_data[impl][device][option_key] = {
+                    "timings_ms": [],
+                    "memory_MiB": [],
+                }
         data[case.name] = case_data
 
     vesin_pairs = {}
     pending = {}
     for case in cases:
-        too_slow = set()
+        # why the remaining structures are skipped, for each implementation & options
+        skipped = {}
         for idx, structure in enumerate(case.structures()):
             atoms = structure.build()
             print(f"\n# Benchmarking case '{case.name}' with {len(atoms)} atoms")
@@ -167,21 +209,33 @@ def main(argv=None):
 
             for option in case.options:
                 list_kind = "full" if option.full_list else "half"
-                print(f"Cutoff: {option.cutoff} Å, {list_kind} list")
+                option_key = f"cutoff_{option.cutoff}_{list_kind}"
+                # the number of pairs is added to this line after the first successful
+                # run, messages from before that are delayed to not break the line.
+                print(
+                    f"Cutoff: {option.cutoff} Å, {list_kind} list", end="", flush=True
+                )
+                header_done = False
+                delayed = []
 
                 for impl, device in tasks:
                     if option.full_list not in get_implementation(impl).full_list:
                         continue
 
+                    results = data[case.name][impl][device][option_key]
                     key = (case.name, idx, option.cutoff, option.full_list)
                     skip_key = (impl, device, option.cutoff, option.full_list)
-                    if skip_key in too_slow:
-                        data[case.name][impl][device][
-                            f"cutoff_{option.cutoff}_{list_kind}"
-                        ].append(float("nan"))
-                        print(
-                            f"    {f'{impl} ({device})':{name_width}} skipped, too slow"
+                    if skip_key in skipped:
+                        results["timings_ms"].append(float("nan"))
+                        results["memory_MiB"].append(float("nan"))
+                        message = (
+                            f"    {f'{impl} ({device})':{name_width}} skipped, "
+                            f"{skipped[skip_key]}"
                         )
+                        if header_done:
+                            print(message)
+                        else:
+                            delayed.append((message, sys.stdout))
                         continue
 
                     result = subprocess.run(
@@ -202,35 +256,61 @@ def main(argv=None):
                         text=True,
                     )
 
-                    if result.stderr:
-                        for line in result.stderr.strip().splitlines():
-                            print(f"+++ {line}", file=sys.stderr)
-
                     timing = float("nan")
+                    memory = float("nan")
                     n_pairs = None
                     if result.returncode != 0 or not result.stdout.strip():
                         pass
                     else:
                         tokens = result.stdout.strip().split()
-                        if len(tokens) == 2:
+                        if len(tokens) == 3:
                             try:
                                 n_pairs = int(tokens[0])
                                 timing = float(tokens[1])
+                                memory = float(tokens[2])
                             except ValueError:
                                 n_pairs = None
                                 timing = float("nan")
-                    data[case.name][impl][device][
-                        f"cutoff_{option.cutoff}_{list_kind}"
-                    ].append(timing)
+                                memory = float("nan")
+                    results["timings_ms"].append(1e3 * timing)
+                    results["memory_MiB"].append(memory / 1024**2)
                     label = f"{impl} ({device})"
-                    if n_pairs is None:
-                        print(f"    {label:{name_width}} did not run")
-                    else:
-                        print(f"    {label:{name_width}} took {1e3 * timing:.4f} ms")
 
-                    if timing > 10.0:
-                        too_slow.add(skip_key)
-                        print(f"    {label:{name_width}} too slow, skipping for next")
+                    for line in result.stderr.strip().splitlines():
+                        delayed.append((f"+++ {line}", sys.stderr))
+                    if n_pairs is None:
+                        delayed.append(
+                            (f"    {label:{name_width}} did not run", sys.stdout)
+                        )
+                    elif not header_done:
+                        print(f", {format_pairs(n_pairs)} pairs", flush=True)
+                        header_done = True
+
+                    if header_done:
+                        for message, file in delayed:
+                            print(message, file=file, flush=True)
+                        delayed = []
+
+                    if n_pairs is not None:
+                        # round to 4 significant digits, going back to float since
+                        # `.4g` alone would print large values as 1.235e+04
+                        timing_ms = float(f"{1e3 * timing:.4g}")
+                        memory_mib = float(f"{memory / 1024**2:.4g}")
+                        print(
+                            f"    {label:{name_width}} took {timing_ms:g} ms, "
+                            f"{memory_mib:g} MiB at peak"
+                        )
+
+                    if timing > args.max_time:
+                        skipped[skip_key] = "too slow"
+                    elif device == "cpu" and memory > max_cpu_memory:
+                        skipped[skip_key] = "too much memory"
+
+                    if skip_key in skipped:
+                        print(
+                            f"    {label:{name_width}} {skipped[skip_key]}, "
+                            "skipping for next"
+                        )
 
                     if n_pairs is None:
                         continue
@@ -246,6 +326,11 @@ def main(argv=None):
                             pending.setdefault(key, []).append((impl, device, n_pairs))
                         else:
                             check_pairs(impl, device, n_pairs, reference, *key)
+
+                if not header_done:
+                    print(flush=True)
+                    for message, file in delayed:
+                        print(message, file=file, flush=True)
 
     if args.output is not None:
         json.dump(data, open(args.output, "w"), indent=4)

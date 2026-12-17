@@ -1,4 +1,5 @@
 import importlib.metadata
+import os
 
 import numpy as np
 
@@ -19,6 +20,10 @@ class KUPSNeighborList(NeighborList):
         return importlib.metadata.version("kups")
 
     def __init__(self, atoms, cutoff, full_list, device="cpu"):
+        # By default, jax reserves most of the GPU memory on first use, which would
+        # hide the actual memory usage.
+        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+
         import jax
         import jax.numpy as jnp
         from kups.core.cell import (

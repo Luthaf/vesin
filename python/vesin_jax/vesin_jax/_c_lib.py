@@ -92,19 +92,23 @@ def _setup_functions(lib):
     lib.vesin_jax_free_dynamic_state.argtypes = [ctypes.c_void_p]
     lib.vesin_jax_free_dynamic_state.restype = None
 
-    lib.vesin_jax_state_type_id.argtypes = []
-    lib.vesin_jax_state_type_id.restype = ctypes.c_void_p
-
-    lib.vesin_jax_state_type_info.argtypes = []
-    lib.vesin_jax_state_type_info.restype = ctypes.c_void_p
-
     for platform in ["cpu", "CUDA"]:
-        # the type of the `ffi::State` used by `vesin_jax_compute`
+        type_id = getattr(lib, f"vesin_jax_state_type_id_{platform}")
+        type_id.argtypes = []
+        type_id.restype = ctypes.c_void_p
+
+        type_info = getattr(lib, f"vesin_jax_state_type_info_{platform}")
+        type_info.argtypes = []
+        type_info.restype = ctypes.c_void_p
+
+        # the type of the `ffi::State` used by `vesin_jax_compute`. Each platform
+        # has its own registry of types in XLA, assigning its own type ids, so
+        # each platform also needs its own type.
         jax.ffi.register_ffi_type(
             "vesin_jax_state",
             {
-                "type_id": jax.ffi.pycapsule(lib.vesin_jax_state_type_id()),
-                "type_info": jax.ffi.pycapsule(lib.vesin_jax_state_type_info()),
+                "type_id": jax.ffi.pycapsule(type_id()),
+                "type_info": jax.ffi.pycapsule(type_info()),
             },
             platform=platform,
         )
@@ -112,8 +116,9 @@ def _setup_functions(lib):
         for name in _FFI_TARGETS:
             execute = jax.ffi.pycapsule(getattr(lib, f"{name}_{platform}"))
             if name == "vesin_jax_compute":
+                create_state = getattr(lib, f"vesin_jax_create_state_{platform}")
                 handler = {
-                    "instantiate": jax.ffi.pycapsule(lib.vesin_jax_create_state),
+                    "instantiate": jax.ffi.pycapsule(create_state),
                     "execute": execute,
                 }
             else:

@@ -1,3 +1,5 @@
+import gc
+
 import jax
 import jax.numpy as jnp
 import pytest
@@ -273,3 +275,25 @@ def test_devices(device, options, points):
         assert jnp.array_equal(pairs, expected_pairs)
         assert jnp.array_equal(shifts, expected_shifts)
         assert jnp.allclose(distances, expected_distances)
+
+
+@pytest.mark.parametrize("device", DEVICES, ids=str)
+@pytest.mark.parametrize("options", STATIC_OPTIONS, ids=STATIC_OPTIONS_IDS)
+def test_destroy_compiled(device, options, points, box):
+    """Make sure that compiled functions can be destroyed and recompiled without
+    errors (see https://github.com/Luthaf/vesin/pull/234)"""
+    calculator = NeighborList(cutoff=2.1, full_list=True, **options)
+    points = jax.device_put(points, device)
+    box = jax.device_put(box, device)
+
+    def function(points, box):
+        return calculator.compute(points, box, periodic=True, quantities="d")
+
+    compiled = jax.jit(function)
+    (expected,) = jax.block_until_ready(compiled(points, box))
+    del compiled
+    jax.clear_caches()
+    gc.collect()
+
+    (distances,) = jax.jit(function)(points, box)
+    assert jnp.array_equal(distances, expected)

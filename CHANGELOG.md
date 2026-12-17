@@ -17,6 +17,12 @@ changelog](https://keepachangelog.com/en/1.1.0/) format. This project follows
 ### Removed
 -->
 
+### Fixed
+
+#### vesin-jax
+
+- Fix a crash that occurred when destroying a compiled function on CUDA.
+
 ### Changed
 
 - Reduced the overhead of the Python bindings, by removing unnecessary copies of

@@ -59,7 +59,7 @@ class GraphiteCase(BenchmarkCase):
 
     def structures(self):
         # equally spaced number of in-plane cells in log scale
-        repeats = np.logspace(np.log10(2), np.log10(100), num=10)
+        repeats = np.logspace(np.log10(2), np.log10(100), num=7)
 
         structures = []
         for repeat in repeats:

@@ -45,8 +45,13 @@ def determine_super_cell(atoms, max_cell_repeat, max_log_size_delta, max_cell_ra
         ratio = np.max(lengths) / np.min(lengths)
         if np.min(np.abs(np.array(filtered_log_sizes) - log_size)) > max_log_size_delta:
             if log_size < 2 or ratio < max_cell_ratio:
-                filtered_repeats.append((kx, ky, kz))
                 filtered_log_sizes.append(log_size)
+                n_atoms = kx * ky * kz * len(atoms)
+                if n_atoms != len(atoms) and n_atoms < 100:
+                    # skip most very small cells to reduce the number of benchmarks
+                    continue
+
+                filtered_repeats.append((kx, ky, kz))
 
     return filtered_repeats
 
@@ -76,8 +81,8 @@ class DiamondCase(BenchmarkCase):
         atoms = ase.build.bulk("C", "diamond", 3.567, orthorhombic=True)
         repeats = determine_super_cell(
             atoms,
-            max_cell_repeat=40,
-            max_log_size_delta=0.5,
+            max_cell_repeat=65,
+            max_log_size_delta=0.99,
             max_cell_ratio=3,
         )
 

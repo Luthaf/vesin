@@ -38,8 +38,8 @@ class TriclinicCase(BenchmarkCase):
         atoms = _slanted_unit_cell()
         repeats = determine_super_cell(
             atoms,
-            max_cell_repeat=40,
-            max_log_size_delta=0.5,
+            max_cell_repeat=70,
+            max_log_size_delta=0.99,
             max_cell_ratio=3,
         )
 

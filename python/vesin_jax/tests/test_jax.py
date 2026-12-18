@@ -104,19 +104,29 @@ def test_vmap(points, box, options):
     n_pairs = (pairs[:, :, 1] >= 0).sum(axis=1)
     assert jnp.array_equal(n_pairs, jnp.array([8, 0, 10]))
 
+    # the order of pairs is not deterministic on CUDA, so we sort them before
+    # comparing
     for s in range(3):
-        ref_pairs, ref_shifts, ref_distances = function(all_points[s], all_boxes[s])
-        assert jnp.array_equal(pairs[s], ref_pairs)
-        assert jnp.array_equal(shifts[s], ref_shifts)
-        assert jnp.allclose(distances[s], ref_distances)
+        ref_pairs, ref_shifts, ref_distances = sort_pairs(
+            *function(all_points[s], all_boxes[s])
+        )
+        actual_pairs, actual_shifts, actual_distances = sort_pairs(
+            pairs[s], shifts[s], distances[s]
+        )
+        assert jnp.array_equal(actual_pairs, ref_pairs)
+        assert jnp.array_equal(actual_shifts, ref_shifts)
+        assert jnp.allclose(actual_distances, ref_distances)
 
     # the same box for all systems
     pairs, shifts, distances = jax.vmap(function, in_axes=(0, None))(all_points, box)
     for s in range(3):
-        ref_pairs, ref_shifts, ref_distances = function(all_points[s], box)
-        assert jnp.array_equal(pairs[s], ref_pairs)
-        assert jnp.array_equal(shifts[s], ref_shifts)
-        assert jnp.allclose(distances[s], ref_distances)
+        ref_pairs, ref_shifts, ref_distances = sort_pairs(*function(all_points[s], box))
+        actual_pairs, actual_shifts, actual_distances = sort_pairs(
+            pairs[s], shifts[s], distances[s]
+        )
+        assert jnp.array_equal(actual_pairs, ref_pairs)
+        assert jnp.array_equal(actual_shifts, ref_shifts)
+        assert jnp.allclose(actual_distances, ref_distances)
 
     # gradients for each system
     def energy(points, box):
@@ -162,8 +172,9 @@ def test_grad(options, points, box):
     grad_function = jax.grad(function, argnums=(0, 1))
     grad_points, grad_box = grad_function(points, box)
 
-    (vectors,) = calculator.compute(points, box, periodic=True, quantities="D")
-    pairs, shifts = calculator.compute(points, box, periodic=True, quantities="PS")
+    pairs, shifts, vectors = calculator.compute(
+        points, box, periodic=True, quantities="PSD"
+    )
 
     norm = jnp.linalg.norm(vectors, axis=1)
     unit = vectors / jnp.where(norm > 0, norm, 1.0)[:, None]

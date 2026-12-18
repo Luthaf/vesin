@@ -83,7 +83,7 @@ def test_errors(points, box):
         "but this calculation needs 8 pairs"
     )
     with pytest.raises(RuntimeError, match=message):
-        calculator.compute(points, box, periodic=False)
+        jax.block_until_ready(calculator.compute(points, box, periodic=False))
 
 
 @pytest.mark.parametrize("quantities", ["ijS", "D", "d", "ijSDd"])
@@ -171,11 +171,21 @@ def test_pad_neighbors(points, box, device):
     ref_i, ref_j, ref_S, ref_D, ref_d = reference.compute(points, box, True, "ijSDd")
 
     keep = ~padding
-    assert np.all(np.asarray(i)[keep] == np.asarray(ref_i))
-    assert np.all(np.asarray(j)[keep] == np.asarray(ref_j))
-    assert np.all(np.asarray(S)[keep] == np.asarray(ref_S))
-    assert np.allclose(np.asarray(D)[keep], np.asarray(ref_D))
-    assert np.allclose(np.asarray(d)[keep], np.asarray(ref_d))
+    i, j, S, D, d = (np.asarray(array)[keep] for array in (i, j, S, D, d))
+    ref_i, ref_j, ref_S, ref_D, ref_d = (
+        np.asarray(array) for array in (ref_i, ref_j, ref_S, ref_D, ref_d)
+    )
+
+    # the order of pairs is not deterministic on CUDA. There are no periodic
+    # images in this box, so `(i, j)` uniquely identifies a pair.
+    order = np.argsort(i * len(points) + j)
+    ref_order = np.argsort(ref_i * len(points) + ref_j)
+
+    assert np.all(i[order] == ref_i[ref_order])
+    assert np.all(j[order] == ref_j[ref_order])
+    assert np.all(S[order] == ref_S[ref_order])
+    assert np.allclose(D[order], ref_D[ref_order])
+    assert np.allclose(d[order], ref_d[ref_order])
 
 
 @pytest.mark.parametrize("device", DEVICES, ids=str)
@@ -275,7 +285,7 @@ def test_n_pairs(points, box, x64, device):
     # it still fails if the number of pairs is not requested
     message = "point 0 has more neighbors than the requested `padded_to` \\(1\\)"
     with pytest.raises(RuntimeError, match=message):
-        calculator.compute(points, box, True, "P")
+        jax.block_until_ready(calculator.compute(points, box, True, "P"))
 
 
 @pytest.mark.parametrize("device", DEVICES, ids=str)

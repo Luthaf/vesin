@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
@@ -558,6 +559,195 @@ TEST_CASE("Slanted box") {
     }
 
     vesin_free(&neighbors);
+}
+
+TEST_CASE("Dense segment masks, multi-chunk rollover, and warm single-pass parity") {
+    // 137 points in a small box force segments spanning > FILL_CHUNK (128),
+    // exercising 8-wide/4-wide SIMD loops, scalar tails, all 16 4-bit mask
+    // patterns, zero-shift and non-zero periodic shifts, and warm single-pass
+    // growth/shrinkage across repeated calls.
+    constexpr size_t N_POINTS = 137;
+    auto points = std::vector<std::array<double, 3>>(N_POINTS);
+    uint64_t rng = 0x51A7F00D12345678ULL;
+    auto next_u64 = [&]() {
+        uint64_t z = (rng += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    for (size_t i = 0; i < N_POINTS; i++) {
+        for (size_t d = 0; d < 3; d++) {
+            double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+            points[i][d] = u * 4.5 - 0.5;
+        }
+    }
+
+    double box[3][3] = {
+        {4.0, 0.0, 0.0},
+        {0.4, 4.0, 0.0},
+        {0.2, 0.3, 4.0},
+    };
+    bool periodic_all[3] = {true, true, true};
+    bool periodic_none[3] = {false, false, false};
+
+    auto brute_force = [&](const bool periodic[3], double cutoff, bool full) {
+        auto ref = std::vector<Pair>();
+        int32_t lim_x = periodic[0] ? 2 : 0;
+        int32_t lim_y = periodic[1] ? 2 : 0;
+        int32_t lim_z = periodic[2] ? 2 : 0;
+        double cut2 = cutoff * cutoff;
+        for (size_t i = 0; i < N_POINTS; i++) {
+            for (size_t j = 0; j < N_POINTS; j++) {
+                if (!full && j < i) {
+                    continue;
+                }
+                for (int32_t sx = -lim_x; sx <= lim_x; sx++) {
+                    for (int32_t sy = -lim_y; sy <= lim_y; sy++) {
+                        for (int32_t sz = -lim_z; sz <= lim_z; sz++) {
+                            if (i == j && sx == 0 && sy == 0 && sz == 0) {
+                                continue;
+                            }
+                            if (!full && i == j) {
+                                auto total = sx + sy + sz;
+                                if (total < 0 || (total == 0 && (sz < 0 || (sz == 0 && sy < 0)))) {
+                                    continue;
+                                }
+                            }
+                            double shx = static_cast<double>(sx) * box[0][0]
+                                       + static_cast<double>(sy) * box[1][0]
+                                       + static_cast<double>(sz) * box[2][0];
+                            double shy = static_cast<double>(sx) * box[0][1]
+                                       + static_cast<double>(sy) * box[1][1]
+                                       + static_cast<double>(sz) * box[2][1];
+                            double shz = static_cast<double>(sx) * box[0][2]
+                                       + static_cast<double>(sy) * box[1][2]
+                                       + static_cast<double>(sz) * box[2][2];
+                            double vx = (points[j][0] - points[i][0]) + shx;
+                            double vy = (points[j][1] - points[i][1]) + shy;
+                            double vz = (points[j][2] - points[i][2]) + shz;
+                            double d2 = vx * vx + vy * vy + vz * vz;
+                            if (d2 < cut2) {
+                                auto p = Pair{i, j, {sx, sy, sz}, std::sqrt(d2), {vx, vy, vz}};
+                                if (!full) {
+                                    p.canonicalize();
+                                }
+                                ref.push_back(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::sort(ref.begin(), ref.end(), by_canonical_key);
+        return ref;
+    };
+
+    auto verify_list = [&](const VesinNeighborList& nl, const VesinOptions& opt, const std::vector<Pair>& ref) {
+        REQUIRE(nl.length == ref.size());
+        auto actual = std::vector<Pair>(nl.length);
+        for (size_t k = 0; k < nl.length; k++) {
+            if (k > 0) {
+                CHECK(nl.pairs[k][0] >= nl.pairs[k - 1][0]);
+            }
+            actual[k].i = nl.pairs[k][0];
+            actual[k].j = nl.pairs[k][1];
+            if (opt.return_shifts) {
+                actual[k].shift = {nl.shifts[k][0], nl.shifts[k][1], nl.shifts[k][2]};
+            }
+            if (opt.return_distances) {
+                actual[k].distance = nl.distances[k];
+            }
+            if (opt.return_vectors) {
+                actual[k].vector = {nl.vectors[k][0], nl.vectors[k][1], nl.vectors[k][2]};
+            }
+            if (!opt.full) {
+                actual[k].canonicalize();
+            }
+        }
+        std::sort(actual.begin(), actual.end(), by_canonical_key);
+        for (size_t k = 0; k < ref.size(); k++) {
+            REQUIRE(actual[k].i == ref[k].i);
+            REQUIRE(actual[k].j == ref[k].j);
+            if (opt.return_shifts) {
+                REQUIRE(actual[k].shift == ref[k].shift);
+            }
+            if (opt.return_distances) {
+                CHECK_THAT(actual[k].distance, WithinAbs(ref[k].distance, 1e-12));
+            }
+            if (opt.return_vectors) {
+                CHECK_THAT(actual[k].vector[0], WithinAbs(ref[k].vector[0], 1e-12));
+                CHECK_THAT(actual[k].vector[1], WithinAbs(ref[k].vector[1], 1e-12));
+                CHECK_THAT(actual[k].vector[2], WithinAbs(ref[k].vector[2], 1e-12));
+            }
+        }
+    };
+
+    for (bool is_periodic : {true, false}) {
+        const bool* pbc = is_periodic ? periodic_all : periodic_none;
+        for (bool full : {true, false}) {
+            auto ref_small = brute_force(pbc, 1.35, full);
+            auto ref_large = brute_force(pbc, 2.35, full);
+
+            VesinNeighborList nl;
+            const char* err = nullptr;
+
+            // Call 1 (cold two-pass at smaller cutoff), Call 2 (warm single-pass growing capacity),
+            // Call 3 (warm single-pass at same capacity), Call 4 (warm single-pass shrinking count)
+            for (uint32_t step = 0; step < 4; step++) {
+                auto opt = VesinOptions();
+                opt.cutoff = (step == 0 || step == 3) ? 1.35 : 2.35;
+                opt.full = full;
+                opt.sorted = false;
+                opt.algorithm = VesinAutoAlgorithm;
+                opt.n_threads = 1;
+                opt.return_shifts = true;
+                opt.return_distances = true;
+                opt.return_vectors = (step % 2 == 1);
+
+                auto status = vesin_neighbors(
+                    reinterpret_cast<const double (*)[3]>(points.data()),
+                    N_POINTS,
+                    box,
+                    pbc,
+                    {VesinCPU, 0},
+                    nullptr,
+                    opt,
+                    &nl,
+                    &err
+                );
+                REQUIRE(status == VESIN_SUCCESS);
+                REQUIRE(err == nullptr);
+                verify_list(nl, opt, (step == 0 || step == 3) ? ref_small : ref_large);
+            }
+
+            // Also check multi-threaded two-pass parity on the same system
+            auto opt_mt = VesinOptions();
+            opt_mt.cutoff = 2.35;
+            opt_mt.full = full;
+            opt_mt.sorted = true;
+            opt_mt.algorithm = VesinAutoAlgorithm;
+            opt_mt.n_threads = 4;
+            opt_mt.return_shifts = true;
+            opt_mt.return_distances = true;
+            opt_mt.return_vectors = true;
+
+            auto status = vesin_neighbors(
+                reinterpret_cast<const double (*)[3]>(points.data()),
+                N_POINTS,
+                box,
+                pbc,
+                {VesinCPU, 0},
+                nullptr,
+                opt_mt,
+                &nl,
+                &err
+            );
+            REQUIRE(status == VESIN_SUCCESS);
+            verify_list(nl, opt_mt, ref_large);
+
+            vesin_free(&nl);
+        }
+    }
 }
 
 // TODO: tests for full NL

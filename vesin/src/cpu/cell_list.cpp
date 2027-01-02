@@ -21,6 +21,13 @@
 #define VESIN_RESTRICT
 #endif
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#define VESIN_HAS_RUNTIME_AVX2 1
+#else
+#define VESIN_HAS_RUNTIME_AVX2 0
+#endif
+
 using namespace vesin;
 using namespace vesin::cpu;
 
@@ -30,6 +37,44 @@ using namespace vesin::cpu;
 /* ========================================================================== */
 
 namespace {
+
+#if VESIN_HAS_RUNTIME_AVX2
+inline bool cpu_supports_avx2() {
+    static const bool supported = __builtin_cpu_supports("avx2");
+    return supported;
+}
+
+// Branchless 4-lane AVX2 compaction lookup tables indexed by the 4-bit
+// `_mm256_movemask_pd` result `m` in `[0, 15]`:
+//   - `AVX2_POPCNT4[m]`: number of set bits in `m` (`0..4`).
+//   - `AVX2_IDX_LUT[m]`: ascending positions `d` of set bits in `m`, padded
+//     with `0` for unused trailing lanes.
+//   - `AVX2_PERM_F64[m]`: 32-bit lane indices `[2*d, 2*d+1]` for `vpermd`
+//     (`_mm256_permutevar8x32_epi32`) to pack passing `double` lanes into the
+//     low slots of a 256-bit vector.
+alignas(16) constexpr uint8_t AVX2_POPCNT4[16] = {
+    0, 1, 1, 2, 1, 2, 2, 3,
+    1, 2, 2, 3, 2, 3, 3, 4,
+};
+
+alignas(16) constexpr uint32_t AVX2_IDX_LUT[16][4] = {
+    {0, 0, 0, 0}, {0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0},
+    {2, 0, 0, 0}, {0, 2, 0, 0}, {1, 2, 0, 0}, {0, 1, 2, 0},
+    {3, 0, 0, 0}, {0, 3, 0, 0}, {1, 3, 0, 0}, {0, 1, 3, 0},
+    {2, 3, 0, 0}, {0, 2, 3, 0}, {1, 2, 3, 0}, {0, 1, 2, 3},
+};
+
+alignas(32) constexpr int32_t AVX2_PERM_F64[16][8] = {
+    {0, 1, 0, 1, 0, 1, 0, 1}, {0, 1, 0, 1, 0, 1, 0, 1},
+    {2, 3, 0, 1, 0, 1, 0, 1}, {0, 1, 2, 3, 0, 1, 0, 1},
+    {4, 5, 0, 1, 0, 1, 0, 1}, {0, 1, 4, 5, 0, 1, 0, 1},
+    {2, 3, 4, 5, 0, 1, 0, 1}, {0, 1, 2, 3, 4, 5, 0, 1},
+    {6, 7, 0, 1, 0, 1, 0, 1}, {0, 1, 6, 7, 0, 1, 0, 1},
+    {2, 3, 6, 7, 0, 1, 0, 1}, {0, 1, 2, 3, 6, 7, 0, 1},
+    {4, 5, 6, 7, 0, 1, 0, 1}, {0, 1, 4, 5, 6, 7, 0, 1},
+    {2, 3, 4, 5, 6, 7, 0, 1}, {0, 1, 2, 3, 4, 5, 6, 7},
+};
+#endif
 
 /// Everything the distance loops need to know about the current point and
 /// segment. The vector between the current point `i` and a candidate `j` is
@@ -48,8 +93,228 @@ struct PointInSegment {
     double cutoff2;
 };
 
+/// Number of candidates checked at once by `foreach_in_range`
+constexpr size_t FILL_CHUNK = 128;
+
+#if VESIN_HAS_RUNTIME_AVX2
+/// AVX2 4-wide (2x unrolled) candidate counter preserving exact IEEE-754
+/// `(r_j - r_i) + shift` operation order (no FMA). When `ZERO_SHIFT` is true,
+/// skipping `+ 0.0` is bit-exact in round-to-nearest-even because `a - b` is
+/// never `-0.0` for finite equal inputs.
+template <bool ZERO_SHIFT>
+__attribute__((target("avx2"), always_inline))
+inline size_t count_in_range_avx2_impl(const PointInSegment& p, size_t begin, size_t end) {
+    const double* VESIN_RESTRICT x = p.x;
+    const double* VESIN_RESTRICT y = p.y;
+    const double* VESIN_RESTRICT z = p.z;
+    const __m256d vxi = _mm256_set1_pd(p.xi);
+    const __m256d vyi = _mm256_set1_pd(p.yi);
+    const __m256d vzi = _mm256_set1_pd(p.zi);
+    const __m256d vsx = _mm256_set1_pd(p.shift_x);
+    const __m256d vsy = _mm256_set1_pd(p.shift_y);
+    const __m256d vsz = _mm256_set1_pd(p.shift_z);
+    const __m256d vcut2 = _mm256_set1_pd(p.cutoff2);
+
+    size_t count = 0;
+    size_t j = begin;
+    for (; j + 8 <= end; j += 8) {
+        __m256d vx0 = _mm256_sub_pd(_mm256_loadu_pd(x + j), vxi);
+        __m256d vy0 = _mm256_sub_pd(_mm256_loadu_pd(y + j), vyi);
+        __m256d vz0 = _mm256_sub_pd(_mm256_loadu_pd(z + j), vzi);
+        __m256d vx1 = _mm256_sub_pd(_mm256_loadu_pd(x + j + 4), vxi);
+        __m256d vy1 = _mm256_sub_pd(_mm256_loadu_pd(y + j + 4), vyi);
+        __m256d vz1 = _mm256_sub_pd(_mm256_loadu_pd(z + j + 4), vzi);
+        if constexpr (!ZERO_SHIFT) {
+            vx0 = _mm256_add_pd(vx0, vsx);
+            vy0 = _mm256_add_pd(vy0, vsy);
+            vz0 = _mm256_add_pd(vz0, vsz);
+            vx1 = _mm256_add_pd(vx1, vsx);
+            vy1 = _mm256_add_pd(vy1, vsy);
+            vz1 = _mm256_add_pd(vz1, vsz);
+        }
+        __m256d d20 = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(vx0, vx0), _mm256_mul_pd(vy0, vy0)),
+            _mm256_mul_pd(vz0, vz0)
+        );
+        __m256d d21 = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(vx1, vx1), _mm256_mul_pd(vy1, vy1)),
+            _mm256_mul_pd(vz1, vz1)
+        );
+        auto m0 = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_cmp_pd(d20, vcut2, _CMP_LT_OQ)));
+        auto m1 = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_cmp_pd(d21, vcut2, _CMP_LT_OQ)));
+        count += static_cast<size_t>(AVX2_POPCNT4[m0]) + static_cast<size_t>(AVX2_POPCNT4[m1]);
+    }
+    for (; j + 4 <= end; j += 4) {
+        __m256d vx0 = _mm256_sub_pd(_mm256_loadu_pd(x + j), vxi);
+        __m256d vy0 = _mm256_sub_pd(_mm256_loadu_pd(y + j), vyi);
+        __m256d vz0 = _mm256_sub_pd(_mm256_loadu_pd(z + j), vzi);
+        if constexpr (!ZERO_SHIFT) {
+            vx0 = _mm256_add_pd(vx0, vsx);
+            vy0 = _mm256_add_pd(vy0, vsy);
+            vz0 = _mm256_add_pd(vz0, vsz);
+        }
+        __m256d d20 = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(vx0, vx0), _mm256_mul_pd(vy0, vy0)),
+            _mm256_mul_pd(vz0, vz0)
+        );
+        auto m0 = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_cmp_pd(d20, vcut2, _CMP_LT_OQ)));
+        count += static_cast<size_t>(AVX2_POPCNT4[m0]);
+    }
+    for (; j < end; j++) {
+        auto vx = x[j] - p.xi;
+        auto vy = y[j] - p.yi;
+        auto vz = z[j] - p.zi;
+        if constexpr (!ZERO_SHIFT) {
+            vx += p.shift_x;
+            vy += p.shift_y;
+            vz += p.shift_z;
+        }
+        auto distance2 = vx * vx + vy * vy + vz * vz;
+        count += (distance2 < p.cutoff2) ? 1 : 0;
+    }
+    return count;
+}
+
+__attribute__((target("avx2"), always_inline))
+inline size_t count_in_range_avx2_inline(const PointInSegment& p, size_t begin, size_t end) {
+    if (p.shift_x == 0.0 && p.shift_y == 0.0 && p.shift_z == 0.0) {
+        return count_in_range_avx2_impl<true>(p, begin, end);
+    }
+    return count_in_range_avx2_impl<false>(p, begin, end);
+}
+
+inline size_t segment_subranges(
+    const CellSegment& segment,
+    size_t sorted_i,
+    bool full,
+    size_t (&begins)[2],
+    size_t (&ends)[2]
+) {
+    if (segment.contains_self) {
+        size_t n = 0;
+        if (full) {
+            begins[n] = segment.begin;
+            ends[n] = sorted_i;
+            n += 1;
+        }
+        begins[n] = sorted_i + 1;
+        ends[n] = segment.end;
+        return n + 1;
+    }
+    begins[0] = segment.begin;
+    ends[0] = segment.end;
+    return 1;
+}
+
+/// Branchless AVX2 chunk filter writing passing relative offsets into
+/// `passing_j` (capacity >= `FILL_CHUNK + 4`) and, when `NEED_D2` is true,
+/// passing squared distances (or distances when `NEED_SQRT` is also true) into
+/// `passing_d` (capacity >= `FILL_CHUNK + 4`).
+template <bool ZERO_SHIFT, bool NEED_D2, bool NEED_SQRT>
+__attribute__((target("avx2"), always_inline))
+inline size_t filter_chunk_avx2_inline(
+    const PointInSegment& p,
+    size_t chunk,
+    size_t chunk_end,
+    uint32_t* VESIN_RESTRICT passing_j,
+    double* VESIN_RESTRICT passing_d
+) {
+    const double* VESIN_RESTRICT x = p.x;
+    const double* VESIN_RESTRICT y = p.y;
+    const double* VESIN_RESTRICT z = p.z;
+    const __m256d vxi = _mm256_set1_pd(p.xi);
+    const __m256d vyi = _mm256_set1_pd(p.yi);
+    const __m256d vzi = _mm256_set1_pd(p.zi);
+    const __m256d vsx = _mm256_set1_pd(p.shift_x);
+    const __m256d vsy = _mm256_set1_pd(p.shift_y);
+    const __m256d vsz = _mm256_set1_pd(p.shift_z);
+    const __m256d vcut2 = _mm256_set1_pd(p.cutoff2);
+
+    size_t n_passing = 0;
+    size_t j = chunk;
+    for (; j + 4 <= chunk_end; j += 4) {
+        __m256d vx = _mm256_sub_pd(_mm256_loadu_pd(x + j), vxi);
+        __m256d vy = _mm256_sub_pd(_mm256_loadu_pd(y + j), vyi);
+        __m256d vz = _mm256_sub_pd(_mm256_loadu_pd(z + j), vzi);
+        if constexpr (!ZERO_SHIFT) {
+            vx = _mm256_add_pd(vx, vsx);
+            vy = _mm256_add_pd(vy, vsy);
+            vz = _mm256_add_pd(vz, vsz);
+        }
+        __m256d d2 = _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(vx, vx), _mm256_mul_pd(vy, vy)),
+            _mm256_mul_pd(vz, vz)
+        );
+        auto mask = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_cmp_pd(d2, vcut2, _CMP_LT_OQ)));
+
+        __m128i idx_vec = _mm_add_epi32(
+            _mm_load_si128(reinterpret_cast<const __m128i*>(AVX2_IDX_LUT[mask])),
+            _mm_set1_epi32(static_cast<int32_t>(j - chunk))
+        );
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(passing_j + n_passing), idx_vec);
+
+        if constexpr (NEED_D2) {
+            __m256i perm = _mm256_load_si256(reinterpret_cast<const __m256i*>(AVX2_PERM_F64[mask]));
+            __m256d cd2 = _mm256_castsi256_pd(_mm256_permutevar8x32_epi32(_mm256_castpd_si256(d2), perm));
+            _mm256_storeu_pd(passing_d + n_passing, cd2);
+        }
+        n_passing += static_cast<size_t>(AVX2_POPCNT4[mask]);
+    }
+    for (; j < chunk_end; j++) {
+        auto vx = x[j] - p.xi;
+        auto vy = y[j] - p.yi;
+        auto vz = z[j] - p.zi;
+        if constexpr (!ZERO_SHIFT) {
+            vx += p.shift_x;
+            vy += p.shift_y;
+            vz += p.shift_z;
+        }
+        auto distance2 = vx * vx + vy * vy + vz * vz;
+        passing_j[n_passing] = static_cast<uint32_t>(j - chunk);
+        if constexpr (NEED_D2) {
+            passing_d[n_passing] = distance2;
+        }
+        n_passing += (distance2 < p.cutoff2) ? 1 : 0;
+    }
+
+    if constexpr (NEED_SQRT) {
+        size_t k = 0;
+        for (; k + 4 <= n_passing; k += 4) {
+            _mm256_storeu_pd(passing_d + k, _mm256_sqrt_pd(_mm256_loadu_pd(passing_d + k)));
+        }
+        for (; k < n_passing; k++) {
+            passing_d[k] = _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(passing_d[k])));
+        }
+    }
+    return n_passing;
+}
+
+__attribute__((target("avx2"), noinline))
+size_t count_in_range_avx2_entry(const PointInSegment& p, size_t begin, size_t end) {
+    return count_in_range_avx2_inline(p, begin, end);
+}
+
+__attribute__((target("avx2"), noinline))
+size_t filter_chunk_avx2_indices_entry(
+    const PointInSegment& p,
+    size_t chunk,
+    size_t chunk_end,
+    uint32_t* VESIN_RESTRICT passing_j
+) {
+    if (p.shift_x == 0.0 && p.shift_y == 0.0 && p.shift_z == 0.0) {
+        return filter_chunk_avx2_inline<true, false, false>(p, chunk, chunk_end, passing_j, nullptr);
+    }
+    return filter_chunk_avx2_inline<false, false, false>(p, chunk, chunk_end, passing_j, nullptr);
+}
+#endif
+
 /// Count the points in `[begin, end)` within the cutoff of the current point.
 inline size_t count_in_range(const PointInSegment& p, size_t begin, size_t end) {
+#if VESIN_HAS_RUNTIME_AVX2
+    if ((end - begin) >= 16 && cpu_supports_avx2()) {
+        return count_in_range_avx2_entry(p, begin, end);
+    }
+#endif
     const double* VESIN_RESTRICT x = p.x;
     const double* VESIN_RESTRICT y = p.y;
     const double* VESIN_RESTRICT z = p.z;
@@ -64,9 +329,6 @@ inline size_t count_in_range(const PointInSegment& p, size_t begin, size_t end) 
     }
     return count;
 }
-
-/// Number of candidates checked at once by `foreach_in_range`
-constexpr size_t FILL_CHUNK = 128;
 
 /// Call `callback(j, vector, distance2)` for all points `j` in `[begin, end)`
 /// within the cutoff of the current point.
@@ -98,6 +360,27 @@ inline void foreach_in_range(const PointInSegment& p, size_t begin, size_t end, 
         }
         return;
     }
+
+#if VESIN_HAS_RUNTIME_AVX2
+    if (cpu_supports_avx2()) {
+        uint32_t passing_j[FILL_CHUNK + 4];
+        for (size_t chunk = begin; chunk < end; chunk += FILL_CHUNK) {
+            auto chunk_end = std::min(end, chunk + FILL_CHUNK);
+            auto n_passing = filter_chunk_avx2_indices_entry(p, chunk, chunk_end, passing_j);
+            for (size_t k = 0; k < n_passing; k++) {
+                auto j = chunk + passing_j[k];
+                auto vector = Vector{
+                    (x[j] - p.xi) + p.shift_x,
+                    (y[j] - p.yi) + p.shift_y,
+                    (z[j] - p.zi) + p.shift_z,
+                };
+                auto distance2 = vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
+                callback(j, vector, distance2);
+            }
+        }
+        return;
+    }
+#endif
 
     uint32_t passing[FILL_CHUNK];
     for (size_t chunk = begin; chunk < end; chunk += FILL_CHUNK) {
@@ -228,6 +511,63 @@ static void foreach_point(
     }
 }
 
+#if VESIN_HAS_RUNTIME_AVX2
+__attribute__((target("avx2")))
+static void count_pairs_task_avx2(
+    const CellList& cell_list,
+    CellListBuffersCPU& buffers,
+    bool full,
+    double cutoff2,
+    size_t begin,
+    size_t end,
+    std::vector<CellSegment>& segments
+) {
+    auto p = PointInSegment{};
+    p.x = buffers.sorted_x.data();
+    p.y = buffers.sorted_y.data();
+    p.z = buffers.sorted_z.data();
+    p.cutoff2 = cutoff2;
+
+    const auto& cell_start = buffers.cell_start;
+    auto it = std::upper_bound(cell_start.begin(), cell_start.end(), begin);
+    auto cell = static_cast<size_t>(it - cell_start.begin()) - 1;
+
+    auto sorted_i = begin;
+    while (sorted_i < end) {
+        auto cell_end = cell_start[cell + 1];
+        if (cell_end > sorted_i) {
+            cell_list.cell_segments(cell, segments);
+
+            auto last = std::min(cell_end, end);
+            for (; sorted_i < last; sorted_i++) {
+                p.xi = buffers.sorted_x[sorted_i];
+                p.yi = buffers.sorted_y[sorted_i];
+                p.zi = buffers.sorted_z[sorted_i];
+
+                size_t count = 0;
+                for (const auto& segment: segments) {
+                    p.shift_x = segment.shift[0];
+                    p.shift_y = segment.shift[1];
+                    p.shift_z = segment.shift[2];
+
+                    if (segment.contains_self) {
+                        if (full) {
+                            count += count_in_range_avx2_inline(p, segment.begin, sorted_i);
+                        }
+                        count += count_in_range_avx2_inline(p, sorted_i + 1, segment.end);
+                    } else {
+                        count += count_in_range_avx2_inline(p, segment.begin, segment.end);
+                    }
+                }
+
+                buffers.pair_offsets[buffers.original_index[sorted_i] + 1] = count;
+            }
+        }
+        cell += 1;
+    }
+}
+#endif
+
 /// Count the number of pairs for each point, storing it in
 /// `buffers.pair_offsets[original_index + 1]`.
 static void count_pairs(
@@ -247,8 +587,21 @@ static void count_pairs(
     buffers.pair_offsets[0] = 0;
     buffers.segments.resize(std::max<size_t>(1, n_threads));
 
+#if VESIN_HAS_RUNTIME_AVX2
+    const bool use_avx2 = cpu_supports_avx2();
+#endif
+
     pool.run(n_threads, n_tasks, Scheduling::dynamic(1), [&](size_t task, size_t thread_id) {
         auto& segments = buffers.segments[thread_id];
+        auto begin = task * task_size;
+        auto end = std::min(n_points, begin + task_size);
+
+#if VESIN_HAS_RUNTIME_AVX2
+        if (use_avx2) {
+            count_pairs_task_avx2(cell_list, buffers, options.full, cutoff2, begin, end, segments);
+            return;
+        }
+#endif
 
         auto p = PointInSegment{};
         p.x = buffers.sorted_x.data();
@@ -256,8 +609,6 @@ static void count_pairs(
         p.z = buffers.sorted_z.data();
         p.cutoff2 = cutoff2;
 
-        auto begin = task * task_size;
-        auto end = std::min(n_points, begin + task_size);
         foreach_point(cell_list, buffers, begin, end, segments, [&](size_t sorted_i, const std::vector<CellSegment>& cell_segments) {
             p.xi = buffers.sorted_x[sorted_i];
             p.yi = buffers.sorted_y[sorted_i];
@@ -272,6 +623,111 @@ static void count_pairs(
         });
     });
 }
+
+#if VESIN_HAS_RUNTIME_AVX2
+template <typename Writer>
+__attribute__((target("avx2")))
+static void fill_pairs_task_avx2(
+    const CellList& cell_list,
+    CellListBuffersCPU& buffers,
+    VesinOptions options,
+    double cutoff2,
+    size_t begin,
+    size_t end,
+    std::vector<CellSegment>& segments,
+    const Writer& writer
+) {
+    auto p = PointInSegment{};
+    p.x = buffers.sorted_x.data();
+    p.y = buffers.sorted_y.data();
+    p.z = buffers.sorted_z.data();
+    p.cutoff2 = cutoff2;
+
+    const auto* original_index = buffers.original_index.data();
+    const auto* sorted_shifts = buffers.sorted_shifts.data();
+
+    uint32_t passing_j[FILL_CHUNK + 4];
+    double passing_d[FILL_CHUNK + 4];
+
+    const auto& cell_start = buffers.cell_start;
+    auto it = std::upper_bound(cell_start.begin(), cell_start.end(), begin);
+    auto cell = static_cast<size_t>(it - cell_start.begin()) - 1;
+
+    auto sorted_i = begin;
+    while (sorted_i < end) {
+        auto cell_end = cell_start[cell + 1];
+        if (cell_end > sorted_i) {
+            cell_list.cell_segments(cell, segments);
+
+            auto last = std::min(cell_end, end);
+            for (; sorted_i < last; sorted_i++) {
+                p.xi = buffers.sorted_x[sorted_i];
+                p.yi = buffers.sorted_y[sorted_i];
+                p.zi = buffers.sorted_z[sorted_i];
+
+                auto point_i = original_index[sorted_i];
+                auto shift_i = sorted_shifts[sorted_i];
+                auto offset = buffers.pair_offsets[point_i];
+
+                for (const auto& segment: segments) {
+                    p.shift_x = segment.shift[0];
+                    p.shift_y = segment.shift[1];
+                    p.shift_z = segment.shift[2];
+                    auto shift = segment.cell_shift + shift_i;
+                    const bool zero_shift = (p.shift_x == 0.0 && p.shift_y == 0.0 && p.shift_z == 0.0);
+
+                    size_t range_begins[2];
+                    size_t range_ends[2];
+                    auto n_ranges = segment_subranges(segment, sorted_i, options.full, range_begins, range_ends);
+
+                    for (size_t ri = 0; ri < n_ranges; ri++) {
+                        for (size_t chunk = range_begins[ri]; chunk < range_ends[ri]; chunk += FILL_CHUNK) {
+                            auto chunk_end = std::min(range_ends[ri], chunk + FILL_CHUNK);
+                            auto n_passing = zero_shift
+                                ? filter_chunk_avx2_inline<true, Writer::NEED_SQRT, Writer::NEED_SQRT>(
+                                      p, chunk, chunk_end, passing_j, passing_d
+                                  )
+                                : filter_chunk_avx2_inline<false, Writer::NEED_SQRT, Writer::NEED_SQRT>(
+                                      p, chunk, chunk_end, passing_j, passing_d
+                                  );
+
+                            for (size_t k = 0; k < n_passing; k++) {
+                                auto sorted_j = chunk + passing_j[k];
+                                auto vector = Vector{0.0, 0.0, 0.0};
+                                if constexpr (Writer::NEED_VEC) {
+                                    vector = Vector{
+                                        (p.x[sorted_j] - p.xi) + p.shift_x,
+                                        (p.y[sorted_j] - p.yi) + p.shift_y,
+                                        (p.z[sorted_j] - p.zi) + p.shift_z,
+                                    };
+                                }
+                                writer.write_presqrt(
+                                    offset,
+                                    point_i,
+                                    original_index[sorted_j],
+                                    shift - sorted_shifts[sorted_j],
+                                    vector,
+                                    passing_d[k]
+                                );
+                                offset += 1;
+                            }
+                        }
+                    }
+                }
+
+                // Without padding, the pairs fill the whole range of this point
+                // and this loop does nothing.
+                auto pair_end = buffers.pair_offsets[point_i + 1];
+                assert(options.padded_to > 0 || offset == pair_end);
+                for (; offset < pair_end; offset++) {
+                    writer.padding(offset, point_i);
+                }
+            }
+        }
+        cell += 1;
+    }
+}
+#endif
 
 /// Call `writer(offset, point_i, point_j, shift, vector, distance2)` for all
 /// pairs, with `offset` starting at `buffers.pair_offsets[point_i]` for each
@@ -295,8 +751,21 @@ static void fill_pairs(
 
     buffers.segments.resize(std::max<size_t>(1, n_threads));
 
+#if VESIN_HAS_RUNTIME_AVX2
+    const bool use_avx2 = cpu_supports_avx2();
+#endif
+
     pool.run(n_threads, n_tasks, Scheduling::dynamic(1), [&](size_t task, size_t thread_id) {
         auto& segments = buffers.segments[thread_id];
+        auto begin = task * task_size;
+        auto end = std::min(n_points, begin + task_size);
+
+#if VESIN_HAS_RUNTIME_AVX2
+        if (use_avx2) {
+            fill_pairs_task_avx2(cell_list, buffers, options, cutoff2, begin, end, segments, writer);
+            return;
+        }
+#endif
 
         auto p = PointInSegment{};
         p.x = buffers.sorted_x.data();
@@ -307,8 +776,6 @@ static void fill_pairs(
         const auto* original_index = buffers.original_index.data();
         const auto* sorted_shifts = buffers.sorted_shifts.data();
 
-        auto begin = task * task_size;
-        auto end = std::min(n_points, begin + task_size);
         foreach_point(cell_list, buffers, begin, end, segments, [&](size_t sorted_i, const std::vector<CellSegment>& cell_segments) {
             p.xi = buffers.sorted_x[sorted_i];
             p.yi = buffers.sorted_y[sorted_i];
@@ -328,9 +795,9 @@ static void fill_pairs(
 
             // Without padding, the pairs fill the whole range of this point
             // and this loop does nothing.
-            auto end = buffers.pair_offsets[point_i + 1];
-            assert(options.padded_to > 0 || offset == end);
-            for (; offset < end; offset++) {
+            auto pair_end = buffers.pair_offsets[point_i + 1];
+            assert(options.padded_to > 0 || offset == pair_end);
+            for (; offset < pair_end; offset++) {
                 writer.padding(offset, point_i);
             }
         });
@@ -341,12 +808,18 @@ namespace {
 /// Writer for `fill_pairs`, storing pairs in a `VesinNeighborList`.
 template <bool RETURN_SHIFTS, bool RETURN_DISTANCES, bool RETURN_VECTORS>
 struct NeighborListWriter {
+    static constexpr bool NEED_SQRT = RETURN_DISTANCES;
+    static constexpr bool NEED_VEC = RETURN_VECTORS;
     size_t (*pairs)[2];
     int32_t (*shifts)[3];
     double* distances;
     double (*vectors)[3];
 
     void operator()(size_t offset, size_t point_i, size_t point_j, const CellShift& shift, const Vector& vector, double distance2) const {
+        write_presqrt(offset, point_i, point_j, shift, vector, RETURN_DISTANCES ? std::sqrt(distance2) : distance2);
+    }
+
+    inline void write_presqrt(size_t offset, size_t point_i, size_t point_j, const CellShift& shift, const Vector& vector, double distance) const {
         pairs[offset][0] = point_i;
         pairs[offset][1] = point_j;
 
@@ -357,7 +830,7 @@ struct NeighborListWriter {
         }
 
         if (RETURN_DISTANCES) {
-            distances[offset] = std::sqrt(distance2);
+            distances[offset] = distance;
         }
 
         if (RETURN_VECTORS) {
@@ -391,8 +864,14 @@ struct NeighborListWriter {
 
 /// Writer for `fill_pairs`, storing pairs in `VerletCandidates`
 struct CandidatesWriter {
+    static constexpr bool NEED_SQRT = false;
+    static constexpr bool NEED_VEC = false;
     uint32_t* second;
     uint32_t* shifts;
+
+    inline void write_presqrt(size_t offset, size_t point_i, size_t point_j, const CellShift& shift, const Vector& vector, double distance) const {
+        (*this)(offset, point_i, point_j, shift, vector, distance);
+    }
 
     void operator()(size_t offset, size_t point_i, size_t point_j, const CellShift& shift, const Vector& vector, double distance2) const {
         (void)point_i;
@@ -539,6 +1018,227 @@ static void write_neighbors(
     write_pairs(cell_list, buffers, options, counted, n_points, writer);
 }
 
+template <bool RETURN_SHIFTS, bool RETURN_DISTANCES, bool RETURN_VECTORS>
+static void write_neighbors_single_pass_scalar(
+    const CellList& cell_list,
+    CellListBuffersCPU& buffers,
+    VesinOptions options,
+    size_t n_points,
+    GrowableNeighborList& neighbors
+) {
+    buffers.pair_offsets.resize(n_points);
+    const auto* original_index = buffers.original_index.data();
+    auto* sorted_of_point = buffers.pair_offsets.data();
+    for (size_t s = 0; s < n_points; s++) {
+        sorted_of_point[original_index[s]] = s;
+    }
+
+    constexpr size_t CACHE_SIZE = 16;
+    constexpr size_t CACHE_MASK = CACHE_SIZE - 1;
+    if (buffers.segments.size() < CACHE_SIZE) {
+        buffers.segments.resize(CACHE_SIZE);
+    }
+    auto cache_cell = std::array<size_t, CACHE_SIZE>{};
+    cache_cell.fill(std::numeric_limits<size_t>::max());
+
+    auto p = PointInSegment{};
+    p.x = buffers.sorted_x.data();
+    p.y = buffers.sorted_y.data();
+    p.z = buffers.sorted_z.data();
+    p.cutoff2 = options.cutoff * options.cutoff;
+
+    const auto* point_cell = buffers.point_cell.data();
+    const auto* sorted_shifts = buffers.sorted_shifts.data();
+
+    size_t offset = 0;
+    auto writer = NeighborListWriter<RETURN_SHIFTS, RETURN_DISTANCES, RETURN_VECTORS>{
+        neighbors.neighbors.pairs,
+        neighbors.neighbors.shifts,
+        neighbors.neighbors.distances,
+        neighbors.neighbors.vectors,
+    };
+
+    for (size_t point_i = 0; point_i < n_points; point_i++) {
+        auto cell = static_cast<size_t>(point_cell[point_i]);
+        auto slot = cell & CACHE_MASK;
+        if (cache_cell[slot] != cell) {
+            cell_list.cell_segments(cell, buffers.segments[slot]);
+            cache_cell[slot] = cell;
+        }
+        const auto& segments = buffers.segments[slot];
+
+        auto sorted_i = sorted_of_point[point_i];
+        p.xi = buffers.sorted_x[sorted_i];
+        p.yi = buffers.sorted_y[sorted_i];
+        p.zi = buffers.sorted_z[sorted_i];
+        auto shift_i = sorted_shifts[sorted_i];
+
+        foreach_range(segments, p, sorted_i, options.full, [&](const CellSegment& segment, size_t range_begin, size_t range_end) {
+            auto shift = segment.cell_shift + shift_i;
+            foreach_in_range(p, range_begin, range_end, [&](size_t sorted_j, const Vector& vector, double distance2) {
+                if (offset == neighbors.capacity) {
+                    auto new_cap = std::max(offset + 1, neighbors.capacity + neighbors.capacity / 2);
+                    neighbors.neighbors.length = offset;
+                    neighbors.grow(new_cap);
+                    writer.pairs = neighbors.neighbors.pairs;
+                    writer.shifts = neighbors.neighbors.shifts;
+                    writer.distances = neighbors.neighbors.distances;
+                    writer.vectors = neighbors.neighbors.vectors;
+                }
+                writer(offset, point_i, original_index[sorted_j], shift - sorted_shifts[sorted_j], vector, distance2);
+                offset += 1;
+            });
+        });
+    }
+
+    neighbors.neighbors.length = offset;
+}
+
+#if VESIN_HAS_RUNTIME_AVX2
+template <bool RETURN_SHIFTS, bool RETURN_DISTANCES, bool RETURN_VECTORS>
+__attribute__((target("avx2")))
+static void write_neighbors_single_pass_avx2(
+    const CellList& cell_list,
+    CellListBuffersCPU& buffers,
+    VesinOptions options,
+    size_t n_points,
+    GrowableNeighborList& neighbors
+) {
+    buffers.pair_offsets.resize(n_points);
+    const auto* original_index = buffers.original_index.data();
+    auto* sorted_of_point = buffers.pair_offsets.data();
+    for (size_t s = 0; s < n_points; s++) {
+        sorted_of_point[original_index[s]] = s;
+    }
+
+    constexpr size_t CACHE_SIZE = 16;
+    constexpr size_t CACHE_MASK = CACHE_SIZE - 1;
+    if (buffers.segments.size() < CACHE_SIZE) {
+        buffers.segments.resize(CACHE_SIZE);
+    }
+    auto cache_cell = std::array<size_t, CACHE_SIZE>{};
+    cache_cell.fill(std::numeric_limits<size_t>::max());
+
+    auto p = PointInSegment{};
+    p.x = buffers.sorted_x.data();
+    p.y = buffers.sorted_y.data();
+    p.z = buffers.sorted_z.data();
+    p.cutoff2 = options.cutoff * options.cutoff;
+
+    const auto* point_cell = buffers.point_cell.data();
+    const auto* sorted_shifts = buffers.sorted_shifts.data();
+
+    uint32_t passing_j[FILL_CHUNK + 4];
+    double passing_d[FILL_CHUNK + 4];
+
+    size_t offset = 0;
+    auto writer = NeighborListWriter<RETURN_SHIFTS, RETURN_DISTANCES, RETURN_VECTORS>{
+        neighbors.neighbors.pairs,
+        neighbors.neighbors.shifts,
+        neighbors.neighbors.distances,
+        neighbors.neighbors.vectors,
+    };
+
+    for (size_t point_i = 0; point_i < n_points; point_i++) {
+        auto cell = static_cast<size_t>(point_cell[point_i]);
+        auto slot = cell & CACHE_MASK;
+        if (cache_cell[slot] != cell) {
+            cell_list.cell_segments(cell, buffers.segments[slot]);
+            cache_cell[slot] = cell;
+        }
+        const auto& segments = buffers.segments[slot];
+
+        auto sorted_i = sorted_of_point[point_i];
+        p.xi = buffers.sorted_x[sorted_i];
+        p.yi = buffers.sorted_y[sorted_i];
+        p.zi = buffers.sorted_z[sorted_i];
+        auto shift_i = sorted_shifts[sorted_i];
+
+        for (const auto& segment: segments) {
+            p.shift_x = segment.shift[0];
+            p.shift_y = segment.shift[1];
+            p.shift_z = segment.shift[2];
+            auto shift = segment.cell_shift + shift_i;
+            const bool zero_shift = (p.shift_x == 0.0 && p.shift_y == 0.0 && p.shift_z == 0.0);
+
+            size_t range_begins[2];
+            size_t range_ends[2];
+            auto n_ranges = segment_subranges(segment, sorted_i, options.full, range_begins, range_ends);
+
+            for (size_t ri = 0; ri < n_ranges; ri++) {
+                auto range_begin = range_begins[ri];
+                auto range_end = range_ends[ri];
+                for (size_t chunk = range_begin; chunk < range_end; chunk += FILL_CHUNK) {
+                    auto chunk_end = std::min(range_end, chunk + FILL_CHUNK);
+                    auto n_passing = zero_shift
+                        ? filter_chunk_avx2_inline<true, RETURN_DISTANCES, RETURN_DISTANCES>(
+                              p, chunk, chunk_end, passing_j, passing_d
+                          )
+                        : filter_chunk_avx2_inline<false, RETURN_DISTANCES, RETURN_DISTANCES>(
+                              p, chunk, chunk_end, passing_j, passing_d
+                          );
+
+                    if (offset + n_passing > neighbors.capacity) {
+                        auto needed = offset + n_passing;
+                        auto new_cap = std::max(needed, neighbors.capacity + neighbors.capacity / 2);
+                        neighbors.neighbors.length = offset;
+                        neighbors.grow(new_cap);
+                        writer.pairs = neighbors.neighbors.pairs;
+                        writer.shifts = neighbors.neighbors.shifts;
+                        writer.distances = neighbors.neighbors.distances;
+                        writer.vectors = neighbors.neighbors.vectors;
+                    }
+
+                    for (size_t k = 0; k < n_passing; k++) {
+                        auto sorted_j = chunk + passing_j[k];
+                        auto vector = Vector{0.0, 0.0, 0.0};
+                        if constexpr (RETURN_VECTORS) {
+                            vector = Vector{
+                                (p.x[sorted_j] - p.xi) + p.shift_x,
+                                (p.y[sorted_j] - p.yi) + p.shift_y,
+                                (p.z[sorted_j] - p.zi) + p.shift_z,
+                            };
+                        }
+                        writer.write_presqrt(
+                            offset,
+                            point_i,
+                            original_index[sorted_j],
+                            shift - sorted_shifts[sorted_j],
+                            vector,
+                            passing_d[k]
+                        );
+                        offset += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    neighbors.neighbors.length = offset;
+}
+#endif
+
+template <bool RETURN_SHIFTS, bool RETURN_DISTANCES, bool RETURN_VECTORS>
+static void write_neighbors_single_pass(
+    const CellList& cell_list,
+    CellListBuffersCPU& buffers,
+    VesinOptions options,
+    size_t n_points,
+    GrowableNeighborList& neighbors
+) {
+#if VESIN_HAS_RUNTIME_AVX2
+    if (cpu_supports_avx2()) {
+        write_neighbors_single_pass_avx2<RETURN_SHIFTS, RETURN_DISTANCES, RETURN_VECTORS>(
+            cell_list, buffers, options, n_points, neighbors
+        );
+        return;
+    }
+#endif
+    write_neighbors_single_pass_scalar<RETURN_SHIFTS, RETURN_DISTANCES, RETURN_VECTORS>(
+        cell_list, buffers, options, n_points, neighbors
+    );
+}
+
 void vesin::cpu::cell_list_neighbors(
     const Vector* points,
     size_t n_points,
@@ -552,6 +1252,37 @@ void vesin::cpu::cell_list_neighbors(
 
     auto cell_list = CellList(buffers, std::move(box), options.cutoff, n_points, options.full);
     auto counted = build_cell_list(cell_list, points, n_points, options);
+
+    auto flags = (options.return_shifts ? 0b100 : 0)
+               | (options.return_distances ? 0b010 : 0)
+               | (options.return_vectors ? 0b001 : 0);
+
+    // On single-threaded warm calls without padding or caller-managed output
+    // arrays, iterate directly in `point_i` order to eliminate the separate
+    // `count_pairs` pass while preserving identical sorted-by-`i` output and
+    // exact cold-call peak memory.
+    if (counted.search_threads == 1 && !options.pre_allocated_outputs && options.padded_to == 0 && capacity > 0) {
+        auto neighbors = GrowableNeighborList{raw_neighbors, capacity, options};
+        neighbors.reset();
+
+        auto write_sp = &write_neighbors_single_pass<false, false, false>;
+        switch (flags) {
+            case 0b000: write_sp = &write_neighbors_single_pass<false, false, false>; break;
+            case 0b001: write_sp = &write_neighbors_single_pass<false, false, true>; break;
+            case 0b010: write_sp = &write_neighbors_single_pass<false, true, false>; break;
+            case 0b011: write_sp = &write_neighbors_single_pass<false, true, true>; break;
+            case 0b100: write_sp = &write_neighbors_single_pass<true, false, false>; break;
+            case 0b101: write_sp = &write_neighbors_single_pass<true, false, true>; break;
+            case 0b110: write_sp = &write_neighbors_single_pass<true, true, false>; break;
+            case 0b111: write_sp = &write_neighbors_single_pass<true, true, true>; break;
+            default: assert(false && "this should not be reachable");
+        }
+
+        write_sp(cell_list, buffers, options, n_points, neighbors);
+        capacity = neighbors.capacity;
+        return;
+    }
+
     compute_pair_offsets(cell_list, buffers, options, n_points, counted);
 
     // Allocate output buffers at least as large as the retained capacity,
@@ -561,10 +1292,6 @@ void vesin::cpu::cell_list_neighbors(
     neighbors.grow(counted.n_pairs);
 
     // Pick the correct instanciation of write_neighbors
-    auto flags = (options.return_shifts ? 0b100 : 0)
-               | (options.return_distances ? 0b010 : 0)
-               | (options.return_vectors ? 0b001 : 0);
-
     auto write = &write_neighbors<false, false, false>;
     switch (flags) {
         // the three boolean flags are (shifts, distances, vectors)
@@ -768,9 +1495,20 @@ static void fit_cells_in_budget(Vector& n_cells, double max_cells) {
 /// Function to compute both quotient and remainder of the division of a by b.
 /// This function follows Python convention, making sure the remainder have the
 /// same sign as `b`.
-static std::tuple<int32_t, int32_t> divmod(int32_t a, size_t b) {
+static inline std::tuple<int32_t, int32_t> divmod(int32_t a, size_t b) {
     assert(b < (std::numeric_limits<int32_t>::max()));
     auto b_32 = static_cast<int32_t>(b);
+    if (a >= 0) {
+        if (a < b_32) {
+            return std::make_tuple(int32_t(0), a);
+        }
+        auto shifted = a - b_32;
+        if (shifted < b_32) {
+            return std::make_tuple(int32_t(1), shifted);
+        }
+    } else if (a >= -b_32) {
+        return std::make_tuple(int32_t(-1), a + b_32);
+    }
     auto quotient = a / b_32;
     auto remainder = a % b_32;
     if (remainder < 0) {
@@ -1123,8 +1861,13 @@ void CellList::cell_segments(size_t cell, std::vector<CellSegment>& segments) co
         }
 
         auto row_start = static_cast<size_t>(z * n_cells_y + y) * n_cells[0];
-        auto shift_yz = Vector{matrix[1]} * static_cast<double>(shift_y)
-                      + Vector{matrix[2]} * static_cast<double>(shift_z);
+        auto shift_yz = Vector{0.0, 0.0, 0.0};
+        if (shift_y != 0) {
+            shift_yz = shift_yz + Vector{matrix[1]} * static_cast<double>(shift_y);
+        }
+        if (shift_z != 0) {
+            shift_yz = shift_yz + Vector{matrix[2]} * static_cast<double>(shift_z);
+        }
 
         auto x_min = cell_x + row.dx_min;
         auto x_max = cell_x + row.dx_max;
@@ -1153,7 +1896,7 @@ void CellList::cell_segments(size_t cell, std::vector<CellSegment>& segments) co
             auto segment = CellSegment();
             segment.begin = begin;
             segment.end = end;
-            segment.shift = shift_yz + Vector{matrix[0]} * static_cast<double>(shift_x);
+            segment.shift = (shift_x == 0) ? shift_yz : (shift_yz + Vector{matrix[0]} * static_cast<double>(shift_x));
             segment.cell_shift = CellShift{shift_x, shift_y, shift_z};
             segment.contains_self = (
                 row.dy == 0 && row.dz == 0 && shift_x == 0 &&
